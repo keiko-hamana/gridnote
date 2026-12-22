@@ -4,7 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>GridNote</title>
-<meta name="claude:search" content="GridNote（グリッドノート）は、クロスステッチや編み物などマス目のある図案PDFにマスごとの「予定」「完了」の印を付けて進み具合を管理し、手書きノートも書けるWebアプリ。印や手書きはPDFとは別の層に記録するため、何千マス塗っても図案がぼやけない。ペン、蛍光ペン、図形、止めると直線になる補正、白紙・横罫・方眼・ドット方眼のテンプレート、ページ管理、印付きPDFの書き出しに対応。Goodnotesのような手書きノートと進捗トラッカーを合わせたツール。">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0f3d3e">
+<link rel="icon" href="icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="GridNote">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#eef1f0,#101716);--panel:light-dark(#ffffff,#18211f);--ink:light-dark(#14201e,#e8efed);--sub:light-dark(#5b6b68,#9fb0ac);--line:light-dark(#d5ddda,#2a3734);--deep:#0f3d3e;--accent:#ff6b4a;--plan:#ffd21f;--done:#26c46b;--on:light-dark(#dff1ec,#21403b);--onb:light-dark(#9fd4c6,#2f6b60)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
@@ -81,6 +87,7 @@ h2{font-size:20px;margin:0 0 12px}
         <label class="btn" style="display:inline-flex;align-items:center">バックアップを読み込む<input type="file" id="importFile" accept=".json,application/json" hidden></label>
       </div>
       <p class="note" id="lastBk"></p>
+      <p class="note" id="offlineNote">オフラインで使う準備をしています…</p>
       <p class="note" id="storeNote">データはこの端末のブラウザ内に保存されます。iPhone・iPadではホーム画面に追加して使い、ときどきバックアップを書き出してください。1冊だけを別の端末に渡すときは、各カードの「書き出し」を使います。</p>
       <div class="row" style="margin-top:10px"><span class="note" style="margin:0" id="persistText">データを消されにくくする設定：確認中…</span><button class="btn" id="persistBtn">消されにくくする</button></div>
     </div>
@@ -254,9 +261,10 @@ input[type=color]{width:100%;height:44px;border:1px solid var(--line);border-rad
 <script type="module">
 {
 const $ = id => document.getElementById(id);
-const CDN = 'https://cdn.jsdelivr.net/npm/';
-const PDFJS = CDN + 'pdfjs-dist@4.10.38/build/';
-const PDFLIB = CDN + 'pdf-lib@1.17.1/dist/pdf-lib.min.js';
+// PDFを扱う部品は、アプリと同じ場所（lib/）から読み込む。オフラインでも使えるように端末に保存される
+const PDFJS = new URL('lib/pdfjs/', location.href).href;
+const PDFLIB = new URL('lib/pdf-lib.min.js', location.href).href;
+const pdfOpts = data => ({data, cMapUrl:PDFJS + 'cmaps/', cMapPacked:true, standardFontDataUrl:PDFJS + 'standard_fonts/', wasmUrl:PDFJS + 'wasm/', iccUrl:PDFJS + 'iccs/'});
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const A4 = {w:595.28, h:841.89};
@@ -402,8 +410,7 @@ let pdfjsP = null, PDFJSLIB = null;
 function loadPdfjs(){
   return pdfjsP ||= (async () => {
     const lib = await import(PDFJS + 'pdf.min.mjs'); PDFJSLIB = lib;
-    try { globalThis.pdfjsWorker = await import(PDFJS + 'pdf.worker.min.mjs'); } catch (e) {}
-    lib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.mjs';
+    lib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.mjs'; // 同じ場所なので別スレッドで動かせる（画面が固まりにくい）
     return lib;
   })();
 }
@@ -421,7 +428,7 @@ $('addPdf').addEventListener('change', async e => {
     toast('PDFを読み込んでいます…');
     const buf = await f.arrayBuffer();
     const lib = await loadPdfjs();
-    const task = lib.getDocument({data: buf.slice(0)}); const doc = await task.promise; const n = doc.numPages; task.destroy();
+    const task = lib.getDocument(pdfOpts(buf.slice(0))); const doc = await task.promise; const n = doc.numPages; task.destroy();
     const id = uid('p');
     const p = {id, name:f.name.replace(/\.pdf$/i, ''), hasPdf:true, pdfPages:n, created:Date.now(), updated:Date.now(),
       pageList:Array.from({length:n}, (_, i) => ({id:'pdf' + i, k:'pdf', n:i})), pages:{}};
@@ -478,7 +485,7 @@ const tplDocs = new Map();
 async function getTplDoc(id){
   if (tplDocs.has(id)) return tplDocs.get(id);
   const b = await DB.get('files', 'tpl:' + id); if (!b) return null;
-  const lib = await loadPdfjs(); const doc = await lib.getDocument({data: await b.arrayBuffer()}).promise;
+  const lib = await loadPdfjs(); const doc = await lib.getDocument(pdfOpts(await b.arrayBuffer())).promise;
   tplDocs.set(id, doc); return doc;
 }
 // 選んだ種類からページを作る（複数ページのPDFテンプレートはページを選ぶ）
@@ -499,7 +506,7 @@ async function registerTemplate(){
     let blob, w, h, kind = 'image', pages = 1;
     if (/pdf$/i.test(f.type) || /\.pdf$/i.test(f.name)) {
       const buf = await f.arrayBuffer();
-      const lib = await loadPdfjs(); const task = lib.getDocument({data:buf.slice(0)}); const doc = await task.promise;
+      const lib = await loadPdfjs(); const task = lib.getDocument(pdfOpts(buf.slice(0))); const doc = await task.promise;
       const pgx = await doc.getPage(1); const vp1 = pgx.getViewport({scale:1}); w = vp1.width; h = vp1.height; pages = doc.numPages; task.destroy();
       blob = new Blob([buf], {type:'application/pdf'}); kind = 'pdf';
     } else {
@@ -669,7 +676,7 @@ async function openProject(p, pageIdx){
       const blob = await getPdfBlob(p);
       if (!blob) { goHome(); return; }
       const lib = await loadPdfjs();
-      S.docTask = lib.getDocument({data: await blob.arrayBuffer()});
+      S.docTask = lib.getDocument(pdfOpts(await blob.arrayBuffer()));
       S.doc = await S.docTask.promise;
     }
     await DB.put('meta', {id:p.id, page:pageIdx}, 'last');
@@ -2112,6 +2119,13 @@ async function start(){
 }
 start();
 window.__S = S;
+
+/* ---------- オフライン対応（アプリと部品を端末に保存する） ---------- */
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+    $('offlineNote').textContent = 'オフラインでも使えます（アプリを端末に保存済み）。更新はネットにつないで開いたときに届きます。';
+  }).catch(() => { $('offlineNote').textContent = 'この環境ではオフライン用の保存ができません。'; });
+} else $('offlineNote').textContent = 'この環境ではオフライン用の保存ができません。';
 }
 </script>
 </body>
