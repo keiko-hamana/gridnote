@@ -138,6 +138,24 @@ h2{font-size:20px;margin:0 0 12px}
   .prog{min-width:84px}
   .top .t{font-size:14px}
 }
+/* スマホ用のツールバー */
+.pbar{display:flex;gap:2px;align-items:stretch;padding:4px 4px max(6px,env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--line);order:3}
+.pbar button,.psheet .g button{flex:1 1 0;min-width:0;min-height:56px;border:1px solid transparent;border-radius:12px;background:transparent;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:10.5px;padding:2px;color:var(--ink)}
+.pbar svg,.psheet svg{width:22px;height:22px}
+.pbar .l,.psheet .l{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pbar button[aria-pressed=true],.psheet .g button[aria-pressed=true]{background:var(--on);border-color:var(--onb)}
+.pbar button.rc{background:light-dark(#f4f7f6,#1d2826)}
+.pbar button.rc[aria-pressed=true]{background:var(--on)}
+.pbar .sep{flex:none;width:1px;background:var(--line);margin:8px 2px}
+.psheet{position:absolute;left:8px;right:8px;bottom:8px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:8px 10px 10px;z-index:4;box-shadow:0 6px 24px rgba(0,0,0,.18)}
+.psheet .ph{display:flex;align-items:center;justify-content:space-between;font-size:14px;margin-bottom:4px}
+.psheet .g{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.psheet .g button{min-height:64px;border-color:var(--line)}
+.topu{display:none!important}
+body.phone .topu{display:inline-flex!important}
+body.phone .tools{display:none}
+body.phone #prevPg,body.phone #nextPg{display:none}
+body.phone .top{gap:2px}
 /* ページ一覧 */
 #pages{position:absolute;top:0;right:0;bottom:0;width:min(320px,88%);background:var(--panel);border-left:1px solid var(--line);z-index:5;display:flex;flex-direction:column;box-shadow:-8px 0 24px rgba(0,0,0,.15)}
 #pages header{display:flex;align-items:center;justify-content:space-between;padding:8px 8px 8px 16px;border-bottom:1px solid var(--line);font-weight:700}
@@ -155,6 +173,8 @@ h2{font-size:20px;margin:0 0 12px}
   <div class="top">
     <button class="ib" id="backBtn" aria-label="一覧に戻る"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg></button>
     <div class="t" id="title"></div>
+    <button class="ib topu" id="undoTop" aria-label="元に戻す"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 010 12h-2" transform="translate(0 -6)"/></svg></button>
+    <button class="ib topu" id="redoTop" aria-label="やり直し"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 7l5 5-5 5"/><path d="M20 12H10a6 6 0 000 12h2" transform="translate(0 -6)"/></svg></button>
     <div class="pg"><button class="ib" id="prevPg" aria-label="前のページ">‹</button><button id="pgLabel" aria-label="ページ一覧"></button><button class="ib" id="nextPg" aria-label="次のページ">›</button></div>
     <div class="prog" id="progBox"><span id="progText"></span><div class="bar"><b id="progDone"></b><u id="progPlan"></u></div></div>
   </div>
@@ -191,6 +211,7 @@ h2{font-size:20px;margin:0 0 12px}
     <button class="tool grid-only" id="ovBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4h16v16H4z"/><path d="M4 8h16M8 8v12" stroke-width="3" opacity=".5"/></svg>重複範囲</button>
     <button class="tool" id="setBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>設定</button>
   </div>
+  <div class="pbar hide" id="pbar" role="toolbar" aria-label="ツール"></div>
   <div id="stage">
     <canvas id="cvPdf"></canvas>
     <canvas id="cvMarks"></canvas>
@@ -200,6 +221,7 @@ h2{font-size:20px;margin:0 0 12px}
     <div class="banner hide" id="banner"><span id="bannerText"></span><button class="ib" id="bannerBtn">中止</button></div>
     <div class="chip hide" id="cellChip"></div>
     <div class="pill hide" id="pill"></div>
+    <div class="psheet hide" id="psheet"></div>
     <textarea id="textEd" class="hide" spellcheck="false" aria-label="テキスト"></textarea>
     <aside id="pages" class="hide" aria-label="ページ一覧">
       <header>ページ<button class="ib" id="pagesClose" aria-label="閉じる">✕</button></header>
@@ -350,6 +372,7 @@ const FONT = '-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP","Y
 function applySwatches(){
   $('swPlan').style.background = settings.plan; $('swDone').style.background = settings.done;
   $('swPark').style.borderColor = settings.park; $('swPark').style.setProperty('--pk', settings.park);
+  if (typeof renderPbar === 'function') setTimeout(renderPbar);
   $('penDot').setAttribute('fill', settings.penColor); $('hlBar').setAttribute('fill', settings.hlColor);
 }
 const saveSettings = () => DB.put('meta', settings, 'settings');
@@ -727,6 +750,7 @@ async function openPage(i){
   }
   if (S.match && S.match.pid !== S.entry.id) S.match = null;
   if (!$('pages').classList.contains('hide')) renderPageList();
+  renderPbar();
 }
 
 function updatePageNav(){
@@ -1082,6 +1106,7 @@ function setTool(t, silent){
   if (GRID_TOOLS.includes(t) && !isPdfPage()) t = 'pen';
   if (t !== S.tool) commitText();
   S.tool = t;
+  if (t !== 'pan' && settings.recent?.[0] !== t) { settings.recent = [t, ...(settings.recent || []).filter(x => x !== t)].slice(0, 6); saveSettings(); }
   for (const b of document.querySelectorAll('.tool[data-tool]')) b.setAttribute('aria-pressed', String(b.dataset.tool === t));
   if (!silent && S.calib && t !== 'pan') { S.calib = null; hideBanner(); }
   if (!['pen', 'hl', 'shape', 'image'].includes(t) || (t === 'image') !== (S.sel?.t === 'img')) S.sel = null;
@@ -1089,7 +1114,7 @@ function setTool(t, silent){
   if (t === 'match' && !cal() && !silent) { startCalib(); return; }
   if (GRID_TOOLS.includes(t) && !cal() && !silent) { startCalib(); return; }
   if ((cal() || t === 'find') && $('bannerText').textContent.startsWith('マス目に印を')) hideBanner();
-  renderPill(); requestDraw();
+  renderPill(); renderPbar(); requestDraw();
 }
 $('tools').addEventListener('click', e => {
   const b = e.target.closest('.tool[data-tool]'); if (!b) return;
@@ -1120,7 +1145,7 @@ function renderPill(){
   else if (t === 'image') h = '<button data-act="addimg">＋ 画像を追加</button>' + (S.sel?.t === 'img' ? '<span class="gap"></span><button data-act="front">いちばん上へ</button><button data-act="delimg">削除</button>' : '');
   else if (t === 'eraser') h = ws([['stroke', '線ごと消す'], ['part', 'なぞった部分だけ']], settings.inkErase, 'inkErase');
   else if (t === 'erase') h = ws([['all', 'すべて消す'], ['plan', '予定だけ消す'], ['done', '完了だけ戻す'], ['park', 'パーキングだけ消す']], S.eraseMode, 'eraseMode');
-  p.innerHTML = h; p.classList.toggle('hide', !h);
+  p.innerHTML = h; p.classList.toggle('hide', !h || !!sheetGroup);
 }
 $('pill').addEventListener('click', e => {
   const act = e.target.closest('button[data-act]');
@@ -1171,7 +1196,7 @@ function undoRedo(from, to, isUndo){
 }
 $('undoBtn').onclick = () => undoRedo(S.undo, S.redo, true);
 $('redoBtn').onclick = () => undoRedo(S.redo, S.undo, false);
-function updateUndo(){ $('undoBtn').disabled = !S.undo.length; $('redoBtn').disabled = !S.redo.length; }
+function updateUndo(){ $('undoBtn').disabled = $('undoTop').disabled = !S.undo.length; $('redoBtn').disabled = $('redoTop').disabled = !S.redo.length; }
 
 /* ---------- マス目の印 ---------- */
 let stroke = null;
@@ -1288,7 +1313,8 @@ function abortGesture(){
 }
 
 stage.addEventListener('pointerdown', e => {
-  if (!S.entry || e.target.closest('#pages,.pill,.banner,#textEd')) return;
+  if (!S.entry || e.target.closest('#pages,.pill,.banner,#textEd,#psheet')) return;
+  if (sheetGroup) { closeSheet(); return; } // 一覧が開いているときは、外側のタップで閉じるだけ
   if (S.editing) { commitText(); return; } // 入力中は外側のタップで確定するだけ
   stage.setPointerCapture(e.pointerId);
   const p = local(e); ptrs.set(e.pointerId, {...p, type:e.pointerType});
@@ -2102,8 +2128,81 @@ $('setBtn').onclick = async () => {
   $('demo').innerHTML = cells.join('');
 }
 
+/* ---------- スマホ用のツールバー（グループ＋最近使ったツール） ---------- */
+const GROUPS = {
+  write:{name:'書く', icon:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M4 20l1.5-5L16 4.5l3.5 3.5L9 18.5z"/><path d="M14 6.5l3.5 3.5"/></svg>',
+    items:['[data-tool=pen]', '[data-tool=hl]', '[data-tool=shape]', '[data-tool=text]', '[data-tool=image]', '[data-tool=lasso]', '[data-tool=eraser]']},
+  grid:{name:'マス', icon:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16"/></svg>',
+    items:['[data-tool=plan]', '[data-tool=done]', '[data-tool=park]', '[data-tool=erase]', '#rectBtn', '[data-tool=match]', '[data-tool=find]', '#gridBtn']},
+  page:{name:'ページ', icon:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="3" width="13" height="16" rx="1.5"/><path d="M4 7v13a1 1 0 001 1h10"/></svg>',
+    items:['#pagesBtn', '#pdfBtn', '#fitBtn', '#marksBtn']},
+  more:{name:'その他', icon:'<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>',
+    items:['#calBtn', '#ovBtn', '#setBtn']}
+};
+const TOGGLES = ['#rectBtn', '#gridBtn', '#marksBtn'];
+const phoneMQ = matchMedia('(max-width: 767px), (max-height: 500px)');
+let sheetGroup = null;
+function face(sel){
+  const b = $('tools').querySelector(sel); if (!b) return null;
+  const ic = b.querySelector('svg,.sw'), c = ic ? ic.cloneNode(true) : null;
+  if (c) { c.removeAttribute('id'); c.querySelectorAll('[id]').forEach(n => n.removeAttribute('id')); }
+  return {b, icon:c ? c.outerHTML : '', label:b.textContent.trim(), hidden:b.classList.contains('hide'), pressed:b.getAttribute('aria-pressed') === 'true'};
+}
+const visible = sel => { const f = face(sel); return f && !f.hidden; };
+function renderPbar(){
+  const bar = $('pbar'); if (!bar) return;
+  if (!phoneMQ.matches) { bar.innerHTML = ''; return; }
+  const cur = S.tool;
+  const btn = (pb, f, pressed, cls = '') => `<button type="button" data-pb="${pb}" class="${cls}" aria-pressed="${pressed}">${f.icon}<span class="l">${esc(f.label)}</span></button>`;
+  let h = btn('t:pan', face('[data-tool=pan]'), cur === 'pan');
+  const groups = Object.entries(GROUPS).filter(([, g]) => g.items.some(visible));
+  const n = Math.max(2, 6 - groups.length);
+  const rec = (settings.recent || []).filter(t => t !== 'pan' && t !== cur && visible(`[data-tool=${t}]`)).slice(0, n); // 今のツールはグループのボタンに出るので、その前に使ったものを並べる
+  for (const t of rec) h += btn('t:' + t, face(`[data-tool=${t}]`), cur === t, 'rc');
+  h += '<span class="sep"></span>';
+  for (const [k, g] of groups) {
+    const inG = g.items.includes(`[data-tool=${cur}]`);
+    h += btn('g:' + k, inG ? face(`[data-tool=${cur}]`) : {icon:g.icon, label:g.name}, inG || sheetGroup === k, sheetGroup === k ? 'open' : '');
+  }
+  bar.innerHTML = h;
+}
+function renderSheet(){
+  const g = GROUPS[sheetGroup], sh = $('psheet');
+  const items = g.items.map(sel => ({sel, f:face(sel)})).filter(x => x.f && !x.f.hidden);
+  sh.innerHTML = `<div class="ph"><b>${g.name}</b><button type="button" class="ib" data-close aria-label="閉じる">✕</button></div><div class="g">${items.map(x => `<button type="button" data-sel="${x.sel}" aria-pressed="${x.f.pressed || x.f.b.dataset.tool === S.tool}">${x.f.icon}<span class="l">${esc(x.f.label)}</span></button>`).join('')}</div>`;
+  sh.classList.remove('hide'); $('pill').classList.add('hide');
+}
+function openSheet(k){ sheetGroup = k; renderSheet(); renderPbar(); }
+function closeSheet(){ if (!sheetGroup) return; sheetGroup = null; $('psheet').classList.add('hide'); renderPbar(); renderPill(); }
+$('pbar').addEventListener('click', e => {
+  const b = e.target.closest('button[data-pb]'); if (!b) return;
+  const [kind, v] = b.dataset.pb.split(':');
+  if (kind === 'g') { sheetGroup === v ? closeSheet() : openSheet(v); return; }
+  closeSheet();
+  $('tools').querySelector(`[data-tool=${v}]`)?.click();
+});
+$('psheet').addEventListener('click', e => {
+  if (e.target.closest('[data-close]')) { closeSheet(); return; }
+  const b = e.target.closest('button[data-sel]'); if (!b) return;
+  const sel = b.dataset.sel, orig = $('tools').querySelector(sel); if (!orig) return;
+  if (TOGGLES.includes(sel)) { orig.click(); renderSheet(); renderPbar(); return; } // 切り替えボタンは一覧を開いたまま
+  if (orig.dataset.tool && orig.dataset.tool === S.tool) { closeSheet(); renderPill(); $('pill').classList.toggle('hide', !$('pill').innerHTML); return; }
+  closeSheet(); orig.click();
+});
+function applyPhone(){
+  const on = phoneMQ.matches;
+  document.body.classList.toggle('phone', on);
+  $('pbar').classList.toggle('hide', !on);
+  if (!on) closeSheet();
+  renderPbar();
+}
+phoneMQ.addEventListener?.('change', applyPhone);
+$('undoTop').onclick = () => $('undoBtn').click();
+$('redoTop').onclick = () => $('redoBtn').click();
+
 /* ---------- 起動 ---------- */
 async function start(){
+  applyPhone();
   try { const s = await DB.get('meta', 'settings'); if (s) settings = {...settings, ...s}; } catch (e) {}
   if (settings.done === '#add8e6') { settings.done = '#3fb0e8'; saveSettings(); } // 薄すぎた水色を置き換える
   applySwatches();
