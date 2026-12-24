@@ -474,6 +474,7 @@ $('addPdf').addEventListener('change', async e => {
     await DB.put('files', new Blob([buf], {type:'application/pdf'}), id);
     await DB.put('projects', p);
     await loadProjects();
+    $('toast').classList.add('hide');
     openProject(p, 0);
   } catch (err) { console.error(err); toast(pdfErrorText(err), 7000); }
 });
