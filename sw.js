@@ -1,7 +1,7 @@
 // GridNote のオフライン対応
 // アプリ本体と部品を端末に保存し、電波がなくても開けるようにする。
 // 部品（lib/）を入れ替えたときは VERSION を変える。
-const VERSION = 'gridnote-v3-2026-12-24';
+const VERSION = 'gridnote-v4-2026-12-24';
 const FILES = [
   './',
   'index.html',
