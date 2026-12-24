@@ -432,6 +432,28 @@ $('cards').addEventListener('click', async e => {
   }
 });
 
+
+// 古いSafari（iPadOS 18.3以前）には Iterator がないので、PDFを扱う部品が使う分を補う
+(() => {
+  if (typeof globalThis.Iterator !== 'undefined') return;
+  const IP = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+  function Iterator(){}
+  Iterator.prototype = IP;
+  const def = (k, f) => { if (!(k in IP)) Object.defineProperty(IP, k, {value:f, writable:true, configurable:true}); };
+  def('map', function* (f){ let i = 0; for (const v of this) yield f(v, i++); });
+  def('filter', function* (f){ let i = 0; for (const v of this) if (f(v, i++)) yield v; });
+  def('take', function* (n){ if (n <= 0) return; let i = 0; for (const v of this) { yield v; if (++i >= n) return; } });
+  def('drop', function* (n){ let i = 0; for (const v of this) if (i++ >= n) yield v; });
+  def('flatMap', function* (f){ let i = 0; for (const v of this) yield* f(v, i++); });
+  def('toArray', function (){ return [...this]; });
+  def('forEach', function (f){ let i = 0; for (const v of this) f(v, i++); });
+  def('some', function (f){ let i = 0; for (const v of this) if (f(v, i++)) return true; return false; });
+  def('every', function (f){ let i = 0; for (const v of this) if (!f(v, i++)) return false; return true; });
+  def('find', function (f){ let i = 0; for (const v of this) if (f(v, i++)) return v; });
+  def('reduce', function (f, ...init){ let i = 0, acc, first = !init.length; if (!first) acc = init[0]; for (const v of this) { if (first) { acc = v; first = false; } else acc = f(acc, v, i); i++; } return acc; });
+  Iterator.from = o => { const it = typeof o[Symbol.iterator] === 'function' ? o[Symbol.iterator]() : o; return IP.isPrototypeOf(it) ? it : (function* (){ let r; while (!(r = it.next()).done) yield r.value; })(); };
+  globalThis.Iterator = Iterator;
+})();
 let pdfjsP = null, PDFJSLIB = null;
 function loadPdfjs(){
   return pdfjsP ||= (async () => {
@@ -459,13 +481,235 @@ async function checkPdfFile(f){
 }
 // PDFを開く。大きなPDF（8MB以上）は、ページを表示するのに必要な部分だけをその都度読み込む（ファイル全体をメモリに載せない）
 const PDF_EXTRA = {cMapUrl:PDFJS + 'cmaps/', cMapPacked:true, standardFontDataUrl:PDFJS + 'standard_fonts/', wasmUrl:PDFJS + 'wasm/', iccUrl:PDFJS + 'iccs/'};
-async function openPdf(blob){
+async function openPdf(blob, opt = {}){
   const lib = await loadPdfjs();
-  if (blob.size < (8 << 20)) { const task = lib.getDocument({...PDF_EXTRA, data:new Uint8Array(await blob.arrayBuffer())}); return {task, doc:await task.promise}; }
+  if (blob.size < (8 << 20)) { const task = lib.getDocument({...PDF_EXTRA, ...opt, data:new Uint8Array(await blob.arrayBuffer())}); return {task, doc:await task.promise}; }
   const tr = new lib.PDFDataRangeTransport(blob.size, new Uint8Array(await blob.slice(0, 1 << 16).arrayBuffer()));
   tr.requestDataRange = (b, e) => { blob.slice(b, e).arrayBuffer().then(buf => tr.onDataRange(b, new Uint8Array(buf)), err => console.error(err)); };
-  const task = lib.getDocument({...PDF_EXTRA, range:tr, rangeChunkSize:1 << 18, disableAutoFetch:true, disableStream:true});
+  const task = lib.getDocument({...PDF_EXTRA, ...opt, range:tr, rangeChunkSize:1 << 18, disableAutoFetch:true, disableStream:true});
   return {task, doc:await task.promise};
+}
+
+/* ---------- 大きな画像のページを軽く描く ----------
+   600dpiの図案のような「大きなJPEG画像＋文字」のページは、pdf.js が画像をJavaScriptで展開するため、1ページで数百MBのメモリを使う。
+   そこで、PDFの中のJPEGをそのまま取り出して端末（ブラウザ）自身の画像処理で描き、文字や線だけを pdf.js で描く。
+   JPEG以外の大きな画像があるページや、読めないPDFは、今までどおり pdf.js だけで描く */
+const BIG_IMG = 2048 * 2048; // これより大きい画像は端末で描く（pdf.js では描かない）
+const latin1 = u => { let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return s; };
+async function inflate(blobOrBytes){
+  if (typeof DecompressionStream === 'undefined') throw new Error('nodecomp');
+  const b = blobOrBytes instanceof Blob ? blobOrBytes : new Blob([blobOrBytes]);
+  return new Uint8Array(await new Response(b.stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+}
+class PdfLex { // PDFの値を読む（辞書・配列・名前・数・参照など）
+  constructor(u, p = 0){ this.u = u; this.p = p; }
+  ws(){ const u = this.u; for (;;) { const c = u[this.p]; if (c === 37) { while (this.p < u.length && u[this.p] !== 10 && u[this.p] !== 13) this.p++; } else if (c === 0 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32) this.p++; else return; } }
+  end(){ if (this.p >= this.u.length) throw new Error('eod'); }
+  word(){ const u = this.u, a = this.p; while (this.p < u.length && !PdfLex.D[u[this.p]]) this.p++; return latin1(u.subarray(a, this.p)); }
+  // 値を1つ読む。演算子（cm、Do など）のときは {op} を返す
+  val(){
+    this.ws(); this.end(); const u = this.u, c = u[this.p];
+    if (c === 60 && u[this.p + 1] === 60) { this.p += 2; const d = {}; for (;;) { this.ws(); this.end(); if (u[this.p] === 62 && u[this.p + 1] === 62) { this.p += 2; return d; } const k = this.val(); if (typeof k !== 'string') throw new Error('key'); d[k] = this.val(); } }
+    if (c === 91) { this.p++; const a = []; for (;;) { this.ws(); this.end(); if (u[this.p] === 93) { this.p++; return a; } a.push(this.val()); } }
+    if (c === 47) { this.p++; return this.word().replace(/#([0-9a-fA-F]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16))); }
+    if (c === 40) { this.p++; let dep = 1; const a = this.p; while (dep) { this.end(); const x = u[this.p++]; if (x === 92) this.p++; else if (x === 40) dep++; else if (x === 41) dep--; } return {str:u.subarray(a, this.p - 1)}; }
+    if (c === 60) { this.p++; const a = this.p; while (u[this.p] !== 62) { this.end(); this.p++; } this.p++; return {hex:latin1(u.subarray(a, this.p - 1))}; }
+    if ((c >= 48 && c <= 57) || c === 43 || c === 45 || c === 46) {
+      const n = Number(this.word());
+      const save = this.p; // 「12 0 R」は参照
+      try { this.ws(); const a = this.p; const g = this.word(); if (/^\d+$/.test(g)) { this.ws(); if (u[this.p] === 82 && PdfLex.D[u[this.p + 1] ?? 32]) { this.p++; return {ref:n, gen:Number(g)}; } } } catch (e) {}
+      this.p = save; return n;
+    }
+    if (c === 41 || c === 62 || c === 93 || c === 123 || c === 125) { this.p++; return {op:String.fromCharCode(c)}; }
+    const w = this.word(); if (!w) { this.p++; return {op:'?'}; }
+    if (w === 'true') return true; if (w === 'false') return false; if (w === 'null') return null;
+    return {op:w};
+  }
+}
+PdfLex.D = (() => { const d = new Uint8Array(256); for (const c of [0, 9, 10, 12, 13, 32, 40, 41, 60, 62, 91, 93, 123, 125, 47, 37]) d[c] = 1; return d; })();
+const mulM = (a, b) => [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]];
+class PdfLite { // PDFの構造を、必要な部分だけ読む
+  constructor(blob){ this.blob = blob; this.xref = new Map(); this.objs = new Map(); }
+  async bytes(a, n){ return new Uint8Array(await this.blob.slice(a, a + n).arrayBuffer()); }
+  async init(){
+    const sz = this.blob.size, tl = Math.min(sz, 4096), ts = latin1(await this.bytes(sz - tl, tl));
+    const i = ts.lastIndexOf('startxref'); if (i < 0) throw new Error('startxref');
+    let off = parseInt(ts.slice(i + 9).trim(), 10); const seen = new Set();
+    while (Number.isFinite(off) && !seen.has(off)) { seen.add(off); off = await this.readXref(off); }
+    if (!this.trailer?.Root || this.trailer.Encrypt) throw new Error('trailer');
+  }
+  async readXref(off){
+    const head = latin1(await this.bytes(off, 8));
+    if (head.startsWith('xref')) {
+      let n = 1 << 16, txt, ti;
+      for (;;) { txt = latin1(await this.bytes(off, n)); ti = txt.indexOf('trailer'); if (ti >= 0 || off + n >= this.blob.size) break; n *= 4; }
+      if (ti < 0) throw new Error('xref');
+      const t = txt.slice(4, ti).trim().split(/\s+/);
+      for (let k = 0; k + 1 < t.length;) {
+        const st = Number(t[k]), cnt = Number(t[k + 1]); k += 2;
+        for (let j = 0; j < cnt; j++, k += 3) if (t[k + 2] === 'n' && !this.xref.has(st + j)) this.xref.set(st + j, {t:1, off:Number(t[k])});
+      }
+      const L = new PdfLex(await this.bytes(off + ti + 7, 1 << 16)); const tr = L.val();
+      this.trailer ||= tr;
+      if (tr.XRefStm) await this.readXref(tr.XRefStm);
+      return tr.Prev;
+    }
+    const o = await this.rawObj(off), d = o.dict; // 相互参照ストリーム（PDF 1.5以降）
+    if (d.Type !== 'XRef') throw new Error('xrefstm');
+    this.trailer ||= d;
+    const data = await this.streamData(o), W = d.W, idx = d.Index || [0, d.Size], rl = W[0] + W[1] + W[2];
+    let p = 0;
+    const rd = n => { let v = 0; for (let k = 0; k < n; k++) v = v * 256 + data[p++]; return v; };
+    for (let k = 0; k < idx.length; k += 2) for (let j = 0; j < idx[k + 1]; j++) {
+      if (p + rl > data.length) break;
+      const ty = W[0] ? rd(W[0]) : 1, f2 = rd(W[1]), f3 = rd(W[2]), num = idx[k] + j;
+      if (!this.xref.has(num)) { if (ty === 1) this.xref.set(num, {t:1, off:f2}); else if (ty === 2) this.xref.set(num, {t:2, stm:f2, i:f3}); else this.xref.set(num, {t:0}); }
+    }
+    return d.Prev;
+  }
+  async rawObj(off){ // 「12 0 obj << … >> stream」を読む。ストリームなら中身の位置も返す
+    for (let n = 4096; ; n *= 4) {
+      const u = await this.bytes(off, n);
+      try {
+        const L = new PdfLex(u); L.val(); L.val(); const ob = L.val(); if (ob?.op !== 'obj') throw new Error('obj');
+        const v = L.val(); L.ws();
+        if (u[L.p] === 115 && latin1(u.subarray(L.p, L.p + 6)) === 'stream') {
+          let p = L.p + 6; if (u[p] === 13) p++; if (u[p] === 10) p++;
+          return {dict:v, start:off + p};
+        }
+        return {val:v};
+      } catch (e) { if (n >= (1 << 22) || off + n >= this.blob.size) throw e; }
+    }
+  }
+  async get(num){
+    if (this.objs.has(num)) return this.objs.get(num);
+    const x = this.xref.get(num); let r = null;
+    if (x?.t === 1) r = await this.rawObj(x.off);
+    else if (x?.t === 2) {
+      const so = await this.get(x.stm), data = await this.streamData(so), L = new PdfLex(data), N = so.dict.N, first = so.dict.First;
+      const offs = []; for (let k = 0; k < N; k++) { L.val(); offs.push(L.val()); }
+      const L2 = new PdfLex(data, first + offs[x.i]); r = {val:L2.val()};
+    }
+    this.objs.set(num, r); return r;
+  }
+  async res(v){ while (v && typeof v === 'object' && 'ref' in v) { const o = await this.get(v.ref); v = o ? (o.dict ? o : o.val) : null; } return v; } // 参照をたどる（ストリームは {dict,start} のまま）
+  async dictOf(v){ const o = await this.res(v); return o?.dict || o; }
+  async streamLen(o){ return await this.res(o.dict.Length); }
+  async streamData(o){ // ストリームの中身（Flate だけ展開する）
+    const len = await this.streamLen(o), raw = this.blob.slice(o.start, o.start + len);
+    let f = await this.res(o.dict.Filter); f = Array.isArray(f) ? f : f ? [f] : [];
+    let dp = await this.res(o.dict.DecodeParms); dp = Array.isArray(dp) ? await this.res(dp[0]) : dp;
+    if (!f.length) return new Uint8Array(await raw.arrayBuffer());
+    if (f.length > 1 || (f[0] !== 'FlateDecode' && f[0] !== 'Fl')) throw new Error('filter');
+    let u = await inflate(raw);
+    const pr = dp?.Predictor || 1;
+    if (pr >= 10) { // PNG の予測（相互参照ストリームで使われる）
+      const cols = (dp.Columns || 1) * (dp.Colors || 1) * (dp.BitsPerComponent || 8) / 8, bpp = Math.max(1, (dp.Colors || 1) * (dp.BitsPerComponent || 8) / 8), rows = Math.floor(u.length / (cols + 1)), out = new Uint8Array(rows * cols);
+      for (let r = 0; r < rows; r++) {
+        const ft = u[r * (cols + 1)], src = r * (cols + 1) + 1, o = r * cols;
+        for (let c = 0; c < cols; c++) {
+          const a = c >= bpp ? out[o + c - bpp] : 0, b = r ? out[o - cols + c] : 0, cc = r && c >= bpp ? out[o - cols + c - bpp] : 0, x = u[src + c];
+          let v = x;
+          if (ft === 1) v = x + a; else if (ft === 2) v = x + b; else if (ft === 3) v = x + ((a + b) >> 1);
+          else if (ft === 4) { const p = a + b - cc, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - cc); v = x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : cc); }
+          out[o + c] = v & 255;
+        }
+      }
+      u = out;
+    }
+    return u;
+  }
+  async page(n){ // n番目（0から）のページの辞書と、受け継ぐ値
+    let node = await this.dictOf((await this.dictOf(this.trailer.Root)).Pages), inh = {};
+    for (let guard = 0; guard < 64; guard++) {
+      for (const k of ['Resources', 'MediaBox', 'CropBox', 'Rotate']) if (node[k] !== undefined) inh[k] = node[k];
+      if (!node.Kids) return {dict:node, res:await this.dictOf(inh.Resources)};
+      const kids = await this.res(node.Kids); let found = null;
+      for (const kr of kids) { const kd = await this.dictOf(kr); const cnt = kd.Kids ? await this.res(kd.Count) : 1; if (n < cnt) { found = kd; break; } n -= cnt; }
+      if (!found) throw new Error('page');
+      node = found;
+    }
+    throw new Error('depth');
+  }
+  async contentOf(cs){ // ページの内容（配列のときはつなげる）
+    cs = await this.res(cs); const list = Array.isArray(cs) ? cs : [cs], parts = [];
+    for (const c of list) { const o = await this.res(c); if (o?.dict) { parts.push(await this.streamData(o)); parts.push(new Uint8Array([10])); } }
+    const n = parts.reduce((a, b) => a + b.length, 0), u = new Uint8Array(n); let p = 0; for (const x of parts) { u.set(x, p); p += x.length; } return u;
+  }
+  // 大きな画像を探す。全部 JPEG として取り出せるときだけ {imgs:[{start,len,ctm}]} を返す
+  async bigImages(n){
+    const pgd = await this.page(n), imgs = [];
+    const walk = async (u, resD, ctm0, depth) => {
+      const L = new PdfLex(u), st = [], ops = []; let ctm = ctm0;
+      const xo = resD ? await this.dictOf(resD.XObject) : null;
+      for (;;) {
+        L.ws(); if (L.p >= u.length) break;
+        const v = L.val();
+        if (!v || typeof v !== 'object' || !('op' in v)) { ops.push(v); continue; }
+        const op = v.op;
+        if (op === 'q') st.push(ctm); else if (op === 'Q') ctm = st.pop() || ctm0;
+        else if (op === 'cm' && ops.length >= 6) ctm = mulM(ops.slice(-6), ctm);
+        else if (op === 'BI') { // 埋め込み画像：大きいものは対象外
+          const d = {}; for (;;) { const k = L.val(); if (k?.op === 'ID') break; d[k] = L.val(); }
+          if ((d.W || d.Width || 0) * (d.H || d.Height || 0) > BIG_IMG) return false;
+          L.p++; while (L.p < u.length && !(u[L.p] === 69 && u[L.p + 1] === 73 && PdfLex.D[u[L.p - 1]] && PdfLex.D[u[L.p + 2] ?? 32])) L.p++; L.p += 2;
+        } else if (op === 'Do' && typeof ops[ops.length - 1] === 'string' && xo) {
+          const o = await this.res(xo[ops[ops.length - 1]]); const d = o?.dict;
+          if (d?.Subtype === 'Image') {
+            const w = await this.res(d.Width), h = await this.res(d.Height);
+            if (w * h > BIG_IMG) {
+              let f = await this.res(d.Filter); f = Array.isArray(f) ? f : [f];
+              let cs = await this.res(d.ColorSpace); if (Array.isArray(cs) && cs[0] === 'ICCBased') { const icc = await this.res(cs[1]); cs = ['ICC', await this.res(icc.dict.N)]; }
+              const okCs = cs === 'DeviceRGB' || cs === 'DeviceGray' || (Array.isArray(cs) && ((cs[0] === 'ICC' && (cs[1] === 1 || cs[1] === 3)) || cs[0] === 'CalRGB' || cs[0] === 'CalGray'));
+              if (f.length !== 1 || (f[0] !== 'DCTDecode' && f[0] !== 'DCT') || !okCs || d.SMask || d.Mask || d.Decode || d.ImageMask) return false;
+              imgs.push({start:o.start, len:await this.streamLen(o), ctm:ctm.slice()});
+            }
+          } else if (d?.Subtype === 'Form' && depth < 3) {
+            const m = (await this.res(d.Matrix)) || [1, 0, 0, 1, 0, 0];
+            if ((await walk(await this.streamData(o), (await this.dictOf(d.Resources)) || resD, mulM(m, ctm), depth + 1)) === false) return false;
+          }
+        }
+        ops.length = 0;
+      }
+      return true;
+    };
+    if ((await walk(await this.contentOf(pgd.dict.Contents), pgd.res, [1, 0, 0, 1, 0, 0], 0)) === false) return null;
+    return {imgs};
+  }
+}
+const liteCache = new Map(); // PDFごとの構造（ページを移るたびに読み直さない）
+async function fastInfo(key, n){
+  try {
+    if (!liteCache.has(key)) liteCache.set(key, (async () => { const b = await DB.get('files', key); if (!b) throw new Error('nofile'); const L = new PdfLite(b); await L.init(); return L; })());
+    const L = await liteCache.get(key);
+    const r = await L.bigImages(n);
+    if (!r || !r.imgs.length) return null;
+    return {blob:L.blob, imgs:r.imgs};
+  } catch (e) { console.warn('fast path off:', e?.message || e); liteCache.delete(key); return null; }
+}
+// 取り出したJPEGを端末で開く（画像のデータはブラウザが管理するので、pdf.js で展開するよりずっと軽い）
+async function decodeFast(info){
+  const out = [];
+  for (const im of info.imgs) {
+    const url = URL.createObjectURL(new Blob([info.blob.slice(im.start, im.start + im.len)], {type:'image/jpeg'}));
+    const img = new Image(); img.src = url;
+    try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); for (const o of out) releaseFast1(o); return null; }
+    out.push({img, url, ctm:im.ctm});
+  }
+  return out;
+}
+function releaseFast1(o){ o.img.src = ''; URL.revokeObjectURL(o.url); }
+function releaseFast(list){ if (list) for (const o of list) releaseFast1(o); }
+// ページを描く。fast（端末で描く画像）があれば先に描き、その上に文字や線を pdf.js で描く
+function paintPage(ctx, page, vp, fast, bg = true){
+  if (bg) { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height); }
+  if (fast) for (const o of fast) {
+    const t = mulM(o.ctm, vp.transform);
+    ctx.save(); ctx.setTransform(t[0], t[1], t[2], t[3], t[4], t[5]); ctx.transform(1, 0, 0, -1, 0, 1);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(o.img, 0, 0, 1, 1); ctx.restore();
+  }
+  return page.render({canvasContext:ctx, canvas:ctx.canvas, viewport:vp, background:'rgba(0,0,0,0)'});
 }
 // 1つの図案に入っているPDF（ページごとに別ファイルのスキャンなど、複数のこともある）
 const projSrcs = p => p.srcs || (p.hasPdf ? [{key:p.id, name:p.name, pages:p.pdfPages}] : []);
@@ -799,15 +1043,28 @@ async function getPdfBlob(p, key = p.id){
   await DB.put('files', f, key); return f;
 }
 // 図案のPDFは、使うときに1つずつ開く（開いたものは図案を閉じるまで使い回す）
-function docFor(key){
-  if (!S.docs.has(key)) {
-    const pr = (async () => { const blob = await getPdfBlob(S.proj, key); if (!blob) throw {gn:'PDFが選ばれませんでした'}; return openPdf(blob); })();
-    pr.catch(() => S.docs.delete(key));
-    S.docs.set(key, pr);
+// lite：大きな画像を描かない設定で開く（その画像は端末で描く）。文字検索などもこちらを使う
+function docFor(key, lite = true){
+  const k = key + (lite ? '|lite' : '|full');
+  if (!S.docs.has(k)) {
+    const pr = (async () => { const blob = await getPdfBlob(S.proj, key); if (!blob) throw {gn:'PDFが選ばれませんでした'}; return openPdf(blob, lite ? {maxImageSize:BIG_IMG} : {}); })();
+    pr.catch(() => S.docs.delete(k));
+    S.docs.set(k, pr);
   }
-  return S.docs.get(key).then(x => x.doc);
+  return S.docs.get(k).then(x => x.doc);
 }
-function closeDocs(){ for (const pr of S.docs.values()) pr.then(x => x.task.destroy(), () => {}); S.docs.clear(); textCache.clear(); }
+// 図案のページを、描くための準備をする：{page, fast}（fast があれば画像は端末で描く）
+async function pdfPageFor(E, withImg = true){
+  const key = srcOf(E);
+  await docFor(key); // PDFがなければ、ここで選び直してもらう
+  const info = await fastInfo(key, E.n);
+  if (info) {
+    const fast = withImg ? await decodeFast(info) : [];
+    if (fast) return {page:await (await docFor(key, true)).getPage(E.n + 1), fast, info};
+  }
+  return {page:await (await docFor(key, false)).getPage(E.n + 1), fast:null};
+}
+function closeDocs(){ for (const pr of S.docs.values()) pr.then(x => x.task.destroy(), () => {}); S.docs.clear(); textCache.clear(); liteCache.clear(); releaseFast(S.fast); S.fast = null; }
 // 前回開いていたページ（図案ごとに覚えておく）
 let lastPages = {};
 function lastIdx(p){ const i = p.pageList.findIndex(E => E.id === lastPages[p.id]); return Math.max(0, i); }
@@ -840,20 +1097,22 @@ async function openPage(i){
   const E = S.entry, {T, B, fixed} = bgOf(E);
   S.bgE = B; S.fixedInk = fixed;
   if (E.t === 'page' && !T) toast('このページのテンプレートが見つかりません');
-  const srcDoc = E.k === 'pdf' ? await docFor(srcOf(E)) : B.t === 'pdf' ? await getTplDoc(B.tpl) : null;
-  if (S.entry !== E) return; // 読み込み中に別のページに移った
   // 前のページの画像をメモリから片付ける（大きな図案は1ページで100MBを超えることがある）
   if (S.page && S.pageOf !== E) { try { S.page.cleanup(); } catch (e) {} }
-  S.pageOf = E;
-  if (srcDoc) {
-    S.page = await srcDoc.getPage(Math.min(E.k === 'pdf' ? E.n : (B.n || 0), srcDoc.numPages - 1) + 1);
+  releaseFast(S.fast); S.fast = null; S.page = null; S.hi = null;
+  let srcPage = null, fast = null;
+  if (E.k === 'pdf') ({page:srcPage, fast} = await pdfPageFor(E));
+  else if (B.t === 'pdf') { const td = await getTplDoc(B.tpl); if (td) srcPage = await td.getPage(Math.min(B.n || 0, td.numPages - 1) + 1); }
+  if (S.entry !== E) { releaseFast(fast); return; } // 読み込み中に別のページに移った
+  S.pageOf = E; S.fast = fast;
+  if (srcPage) {
+    S.page = srcPage;
     const vp = S.page.getViewport({scale:1});
     S.pw = vp.width; S.ph = vp.height; S.tplImg = null;
     S.baseScale = Math.min(2048 / Math.max(S.pw, S.ph), 4);
     const bc = document.createElement('canvas'), bvp = S.page.getViewport({scale:S.baseScale});
     bc.width = Math.ceil(bvp.width); bc.height = Math.ceil(bvp.height);
-    const bctx = bc.getContext('2d'); bctx.fillStyle = '#fff'; bctx.fillRect(0, 0, bc.width, bc.height);
-    await S.page.render({canvasContext:bctx, canvas:bc, viewport:bvp}).promise;
+    await paintPage(bc.getContext('2d'), S.page, bvp, S.fast).promise;
     S.base = bc;
   } else {
     S.page = null; S.base = null; S.pw = E.w; S.ph = E.h;
@@ -935,7 +1194,7 @@ async function renderHi(){
   if (s * d <= S.baseScale * 1.05) { S.hi = null; requestDraw(); return; }
   const cv = document.createElement('canvas'); cv.width = cvPdf.width; cv.height = cvPdf.height;
   const vp = page.getViewport({scale:s * d, offsetX:tx * d, offsetY:ty * d});
-  const task = page.render({canvasContext:cv.getContext('2d'), canvas:cv, viewport:vp, background:'rgba(0,0,0,0)'});
+  const task = paintPage(cv.getContext('2d'), page, vp, S.fast, !!S.fast);
   S.hiTask = task;
   try { await task.promise; if (S.hiTask === task && S.page === page) { S.hi = {cv, s, tx, ty}; S.hiTask = null; requestDraw(); } } catch (e) {}
 }
@@ -1861,8 +2120,8 @@ async function cellFeats(){
   if (featCache.has(key)) return featCache.get(key);
   const k = Math.min(28 / Math.min(g.cw, g.ch), Math.sqrt(14e6 / (S.pw * S.ph)));
   const vp = S.page.getViewport({scale:k}), cv = document.createElement('canvas'); cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
-  const x = cv.getContext('2d', {willReadFrequently:true}); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height);
-  await S.page.render({canvasContext:x, canvas:cv, viewport:vp}).promise;
+  const x = cv.getContext('2d', {willReadFrequently:true});
+  await paintPage(x, S.page, vp, S.fast).promise;
   const cor = [g.p(g.c1 - 1, g.r1 - 1), g.p(g.c2 + 1, g.r1 - 1), g.p(g.c2 + 1, g.r2 + 1), g.p(g.c1 - 1, g.r2 + 1)];
   const gx0 = Math.max(0, Math.floor(Math.min(...cor.map(q => q[0])) * k)), gy0 = Math.max(0, Math.floor(Math.min(...cor.map(q => q[1])) * k));
   const gx1 = Math.min(cv.width, Math.ceil(Math.max(...cor.map(q => q[0])) * k)), gy1 = Math.min(cv.height, Math.ceil(Math.max(...cor.map(q => q[1])) * k));
@@ -2208,8 +2467,13 @@ async function paintThumb(cv, E){
   try {
     let w = E.w, h = E.h, bg = null;
     const {B, fixed} = bgOf(E);
-    const tdoc = E.k === 'pdf' ? await docFor(srcOf(E)) : B.t === 'pdf' ? await getTplDoc(B.tpl) : null;
-    if (tdoc) { const pgx = await tdoc.getPage(Math.min(E.k === 'pdf' ? E.n : (B.n || 0), tdoc.numPages - 1) + 1); const vp1 = pgx.getViewport({scale:1}); w = vp1.width; h = vp1.height; cv.height = Math.round(cv.width * h / w); const vp = pgx.getViewport({scale:cv.width / w}); bg = pgx; const x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height); await pgx.render({canvasContext:x, canvas:cv, viewport:vp}).promise; if (pgx !== S.page) pgx.cleanup(); }
+    let tdoc = null, tf = null, tp = null;
+    if (E.k === 'pdf') { const r = E === S.entry ? {page:S.page, fast:S.fast} : await pdfPageFor(E); tp = r.page; tf = r.fast; }
+    else if (B.t === 'pdf') tdoc = await getTplDoc(B.tpl);
+    if (tp || tdoc) {
+      const pgx = tp || await tdoc.getPage(Math.min(B.n || 0, tdoc.numPages - 1) + 1); const vp1 = pgx.getViewport({scale:1}); w = vp1.width; h = vp1.height; cv.height = Math.round(cv.width * h / w); const vp = pgx.getViewport({scale:cv.width / w}); bg = pgx;
+      try { await paintPage(cv.getContext('2d'), pgx, vp, tf).promise; } finally { if (pgx !== S.page) { pgx.cleanup(); if (tf !== S.fast) releaseFast(tf); } }
+    }
     const s = cv.width / w, x = cv.getContext('2d');
     if (!bg) { x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height); drawTemplate(x, B, s, 0, 0, cv.width, cv.height, B.t === 'img' ? await getTplImg(B.img) : null); }
     if (fixed) { for (const st of fixed) if (st.t === 'img') await loadImg(st.id); drawImages(x, fixed, s, 0, 0, cv.width, cv.height); x.save(); x.globalCompositeOperation = 'multiply'; drawInkList(x, x, fixed, s, 0, 0, cv.width, cv.height); x.restore(); }
