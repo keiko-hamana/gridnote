@@ -397,7 +397,7 @@ function fmtDate(t){ const d = new Date(t); return `${d.getFullYear()}/${d.getMo
 function renderCards(){
   const box = $('cards');
   if (!projects.length) {
-    box.innerHTML = `<div class="empty"><b>まだ図案やノートがありません</b><ol><li>「PDFを追加」から図案のPDFを選びます。手書きのノートだけなら「新しいノート」を選びます。</li><li>図案の左上と右下のマスをタップして、マス目の位置を合わせます。</li><li>「予定」で刺すマスを、「完了」で刺し終えたマスを塗ります。ペンでメモも書けます。</li></ol></div>`;
+    box.innerHTML = `<div class="empty"><b>まだ図案やノートがありません</b><ol><li>「PDFを追加」から図案のPDFを選びます。手書きのノートだけなら「新しいノート」を選びます。</li><li>図案の四隅のマスをタップして、マス目の位置を合わせます（傾きやゆがみも補正されます）。</li><li>「予定」で刺すマスを、「完了」で刺し終えたマスを塗ります。ペンでメモも書けます。</li></ol></div>`;
     return;
   }
   box.innerHTML = projects.map(p => {
@@ -837,13 +837,44 @@ let raf = 0;
 function requestDraw(){ if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); }
 
 function cal(){ return S.entry && isPdfPage() ? pg().cal : null; }
-function geo(){
-  const c = cal(); if (!c) return null;
-  return {...c, cw:(c.x2 - c.x1) / (c.c2 - c.c1), ch:(c.y2 - c.y1) / (c.r2 - c.r1)};
+/* 位置合わせ：四隅のマスの中心（左上・右上・右下・左下）から、
+   「マスの番号（列 u, 行 v）→ 図案上の位置」の射影変換を作る。傾き・台形のゆがみも補正できる。
+   以前の2点の位置合わせ（x1,y1,x2,y2）は、長方形の四隅として扱う */
+const gridCache = new WeakMap();
+function gridT(c){
+  if (!c) return null;
+  if (gridCache.has(c)) return gridCache.get(c);
+  const q = c.q || [[c.x1, c.y1], [c.x2, c.y1], [c.x2, c.y2], [c.x1, c.y2]];
+  const [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = q;
+  let a, b, cc, d, e, f, g = 0, h = 0;
+  const sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3;
+  if (Math.abs(sx) < 1e-9 && Math.abs(sy) < 1e-9) { a = x1 - x0; b = x3 - x0; d = y1 - y0; e = y3 - y0; }
+  else {
+    const dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2, den = dx1 * dy2 - dx2 * dy1;
+    g = (sx * dy2 - dx2 * sy) / den; h = (dx1 * sy - sx * dy1) / den;
+    a = x1 - x0 + g * x1; b = x3 - x0 + h * x3; d = y1 - y0 + g * y1; e = y3 - y0 + h * y3;
+  }
+  cc = x0; f = y0;
+  const nu = c.c2 - c.c1, nv = c.r2 - c.r1;
+  // 逆変換（図案上の位置 → 0〜1 の四角形の中の位置）
+  const A = e - f * h, B = cc * h - b, C = b * f - cc * e, D = f * g - d, E = a - cc * g, F = cc * d - a * f, G = d * h - e * g, Hh = b * g - a * h, I = a * e - b * d;
+  const T = {c1:c.c1, r1:c.r1, c2:c.c2, r2:c.r2,
+    p(u, v){ const S0 = (u - c.c1) / nu, T0 = (v - c.r1) / nv, w = g * S0 + h * T0 + 1; return [(a * S0 + b * T0 + cc) / w, (d * S0 + e * T0 + f) / w]; },
+    inv(x, y){ const w = G * x + Hh * y + I; return [c.c1 + nu * (A * x + B * y + C) / w, c.r1 + nv * (D * x + E * y + F) / w]; }};
+  T.cw = (Math.hypot(x1 - x0, y1 - y0) + Math.hypot(x2 - x3, y2 - y3)) / 2 / nu;
+  T.ch = (Math.hypot(x3 - x0, y3 - y0) + Math.hypot(x2 - x1, y2 - y1)) / 2 / nv;
+  gridCache.set(c, T); return T;
+}
+function geo(){ return gridT(cal()); }
+// マスの範囲（列 u0〜u1, 行 v0〜v1。マスの中心が整数）の四角形を、変換 f で画面などの座標にして path に加える
+function quadPath(x, T, u0, v0, u1, v1, f){
+  const P = [T.p(u0, v0), T.p(u1, v0), T.p(u1, v1), T.p(u0, v1)].map(([px, py]) => f(px, py));
+  x.moveTo(P[0][0], P[0][1]); for (let i = 1; i < 4; i++) x.lineTo(P[i][0], P[i][1]); x.closePath();
 }
 function cellAt(p){
   const g = geo(); if (!g) return null;
-  const c = Math.round(g.c1 + (p.x - g.x1) / g.cw), r = Math.round(g.r1 + (p.y - g.y1) / g.ch);
+  const [u, v] = g.inv(p.x, p.y); if (!isFinite(u) || !isFinite(v)) return null;
+  const c = Math.round(u), r = Math.round(v);
   if (c < g.c1 || c > g.c2 || r < g.r1 || r > g.r2) return null;
   return {c, r};
 }
@@ -982,58 +1013,68 @@ function draw(){
   const m = ctx(cvMarks), k = ctx(cvInk), u = ctx(cvUi);
   const g = geo();
   if (g) {
-    const cw = g.cw * s, ch = g.ch * s;
-    const ox = tx + (g.x1 - g.cw / 2) * s, oy = ty + (g.y1 - g.ch / 2) * s;
-    const cA = Math.max(g.c1, g.c1 + Math.floor(-ox / cw)), cB = Math.min(g.c2, g.c1 + Math.ceil((W - ox) / cw));
-    const rA = Math.max(g.r1, g.r1 + Math.floor(-oy / ch)), rB = Math.min(g.r2, g.r1 + Math.ceil((H - oy) / ch));
+    const sc = (px, py) => [tx + px * s, ty + py * s];
+    const Q = (x, u0, v0, u1, v1) => quadPath(x, g, u0, v0, u1, v1, sc);
+    const cw = g.cw * s, ch = g.ch * s, cpx = Math.min(cw, ch);
+    // 画面に見えているマスの範囲
+    let cA = g.c1, cB = g.c2, rA = g.r1, rB = g.r2;
+    const vc = [[0, 0], [W, 0], [W, H], [0, H]].map(([X, Y]) => g.inv((X - tx) / s, (Y - ty) / s));
+    if (vc.every(([u, v]) => isFinite(u) && isFinite(v))) {
+      cA = Math.max(g.c1, Math.floor(Math.min(...vc.map(q => q[0])))); cB = Math.min(g.c2, Math.ceil(Math.max(...vc.map(q => q[0]))));
+      rA = Math.max(g.r1, Math.floor(Math.min(...vc.map(q => q[1])))); rB = Math.min(g.r2, Math.ceil(Math.max(...vc.map(q => q[1]))));
+    }
     if (S.showMarks) {
       m.globalAlpha = settings.alpha;
       for (const [col, st] of [[settings.plan, 1], [settings.done, 2]]) {
-        m.fillStyle = col;
-        for (let r = rA; r <= rB; r++) for (let c = cA; c <= cB; c++) if (S.marks.get(c + ',' + r) === st) m.fillRect(ox + (c - g.c1) * cw, oy + (r - g.r1) * ch, cw + 0.5, ch + 0.5);
+        m.fillStyle = col; m.beginPath(); let any = false;
+        for (let r = rA; r <= rB; r++) for (let c = cA; c <= cB; c++) if (S.marks.get(c + ',' + r) === st) { Q(m, c - .5, r - .5, c + .5, r + .5); any = true; }
+        if (any) m.fill();
       }
       m.globalAlpha = 1;
     }
     if (S.showMarks && S.park.size) { // パーキング：枠と右上の四角
-      k.save(); k.strokeStyle = k.fillStyle = settings.park; const lw = Math.max(1.5, Math.min(cw, ch) * 0.12); k.lineWidth = lw;
+      k.save(); k.strokeStyle = k.fillStyle = settings.park; const lw = Math.max(1.5, cpx * 0.12); k.lineWidth = lw;
+      const e = lw / 2 / Math.max(1, cpx); k.beginPath();
+      const fillP = new Path2D();
       for (let r = rA; r <= rB; r++) for (let c = cA; c <= cB; c++) if (S.park.has(c + ',' + r)) {
-        const X = ox + (c - g.c1) * cw, Y = oy + (r - g.r1) * ch;
-        k.strokeRect(X + lw / 2, Y + lw / 2, cw - lw, ch - lw); k.fillRect(X + cw * 0.6, Y, cw * 0.4, ch * 0.4);
+        Q(k, c - .5 + e, r - .5 + e, c + .5 - e, r + .5 - e); Q(fillP, c + .1, r - .5, c + .5, r - .1);
       }
+      k.stroke(); k.fill(fillP);
       k.restore();
     }
     const o = pg().ov;
     if (o && (o.rows || o.cols)) {
-      u.save(); u.strokeStyle = '#d94a2b'; u.lineWidth = 2; u.setLineDash([6, 4]);
-      const L = ox, T = oy, R = ox + (g.c2 - g.c1 + 1) * cw, B = oy + (g.r2 - g.r1 + 1) * ch;
-      if (o.rows) { const yy = T + o.rows * ch; u.beginPath(); u.moveTo(L, yy); u.lineTo(R, yy); u.stroke(); }
-      if (o.cols) { const xx = L + o.cols * cw; u.beginPath(); u.moveTo(xx, T); u.lineTo(xx, B); u.stroke(); }
-      u.restore();
+      u.save(); u.strokeStyle = '#d94a2b'; u.lineWidth = 2; u.setLineDash([6, 4]); u.beginPath();
+      const ln = (ua, va, ub, vb) => { const A = sc(...g.p(ua, va)), B = sc(...g.p(ub, vb)); u.moveTo(A[0], A[1]); u.lineTo(B[0], B[1]); };
+      if (o.rows) ln(g.c1 - .5, g.r1 - .5 + o.rows, g.c2 + .5, g.r1 - .5 + o.rows);
+      if (o.cols) ln(g.c1 - .5 + o.cols, g.r1 - .5, g.c1 - .5 + o.cols, g.r2 + .5);
+      u.stroke(); u.restore();
     }
-    if ((S.showGrid || S.calib) && cw > 8) {
+    if ((S.showGrid || S.calib) && cpx > 8) {
       u.save(); u.strokeStyle = 'rgba(0,120,255,.35)'; u.lineWidth = 1; u.beginPath();
-      for (let c = cA; c <= cB + 1; c++) { const xx = Math.round(ox + (c - g.c1) * cw) + .5; u.moveTo(xx, Math.max(0, oy + (rA - g.r1) * ch)); u.lineTo(xx, Math.min(H, oy + (rB - g.r1 + 1) * ch)); }
-      for (let r = rA; r <= rB + 1; r++) { const yy = Math.round(oy + (r - g.r1) * ch) + .5; u.moveTo(Math.max(0, ox + (cA - g.c1) * cw), yy); u.lineTo(Math.min(W, ox + (cB - g.c1 + 1) * cw), yy); }
+      for (let c = cA; c <= cB + 1; c++) { const A = sc(...g.p(c - .5, rA - .5)), B = sc(...g.p(c - .5, rB + .5)); u.moveTo(A[0], A[1]); u.lineTo(B[0], B[1]); }
+      for (let r = rA; r <= rB + 1; r++) { const A = sc(...g.p(cA - .5, r - .5)), B = sc(...g.p(cB + .5, r - .5)); u.moveTo(A[0], A[1]); u.lineTo(B[0], B[1]); }
       u.stroke(); u.restore();
     }
     if (S.match && S.match.pid === S.entry.id && S.tool === 'match') { // 同じ記号の候補
-      const cand = matchCands(); u.save(); u.lineWidth = Math.max(1.5, Math.min(cw, ch) * 0.1); u.strokeStyle = '#ff6b4a';
-      for (const key of cand) { const [c, r] = key.split(',').map(Number); if (c < cA || c > cB || r < rA || r > rB) continue; const lw = u.lineWidth; u.strokeRect(ox + (c - g.c1) * cw + lw / 2, oy + (r - g.r1) * ch + lw / 2, cw - lw, ch - lw); }
-      if (S.match.ref) { const {c, r} = S.match.ref; u.lineWidth = 3; u.strokeStyle = '#0f3d3e'; u.strokeRect(ox + (c - g.c1) * cw - 1, oy + (r - g.r1) * ch - 1, cw + 2, ch + 2); }
-      if (S.match.range) { const R0 = S.match.range; u.setLineDash([6, 4]); u.lineWidth = 2; u.strokeStyle = '#0f3d3e'; u.strokeRect(ox + (R0.c0 - g.c1) * cw, oy + (R0.r0 - g.r1) * ch, (R0.c1 - R0.c0 + 1) * cw, (R0.r1 - R0.r0 + 1) * ch); }
+      const cand = matchCands(); u.save(); u.lineWidth = Math.max(1.5, cpx * 0.1); u.strokeStyle = '#ff6b4a';
+      const e = u.lineWidth / 2 / Math.max(1, cpx); u.beginPath();
+      for (const key of cand) { const [c, r] = key.split(',').map(Number); if (c < cA || c > cB || r < rA || r > rB) continue; Q(u, c - .5 + e, r - .5 + e, c + .5 - e, r + .5 - e); }
+      u.stroke();
+      if (S.match.ref) { const {c, r} = S.match.ref, e2 = 1.5 / Math.max(1, cpx); u.lineWidth = 3; u.strokeStyle = '#0f3d3e'; u.beginPath(); Q(u, c - .5 - e2, r - .5 - e2, c + .5 + e2, r + .5 + e2); u.stroke(); }
+      if (S.match.range) { const R0 = S.match.range; u.setLineDash([6, 4]); u.lineWidth = 2; u.strokeStyle = '#0f3d3e'; u.beginPath(); Q(u, R0.c0 - .5, R0.r0 - .5, R0.c1 + .5, R0.r1 + .5); u.stroke(); }
       u.restore();
     }
     if (S.hover && GRID_TOOLS.includes(S.tool)) {
-      const hx = ox + (S.hover.c - g.c1) * cw, hy = oy + (S.hover.r - g.r1) * ch;
+      const {c, r} = S.hover;
       u.save(); u.fillStyle = 'rgba(255,107,74,.07)';
-      u.fillRect(ox, hy, (g.c2 - g.c1 + 1) * cw, ch); u.fillRect(hx, oy, cw, (g.r2 - g.r1 + 1) * ch);
-      u.strokeStyle = '#ff6b4a'; u.lineWidth = 2; u.strokeRect(hx, hy, cw, ch); u.restore();
+      u.beginPath(); Q(u, g.c1 - .5, r - .5, g.c2 + .5, r + .5); u.fill(); u.beginPath(); Q(u, c - .5, g.r1 - .5, c + .5, g.r2 + .5); u.fill();
+      u.strokeStyle = '#ff6b4a'; u.lineWidth = 2; u.beginPath(); Q(u, c - .5, r - .5, c + .5, r + .5); u.stroke(); u.restore();
     }
     if (S.rubber) {
       const {a, b} = S.rubber, c0 = Math.min(a.c, b.c), c1 = Math.max(a.c, b.c), r0 = Math.min(a.r, b.r), r1 = Math.max(a.r, b.r);
       u.save(); u.fillStyle = 'rgba(15,61,62,.12)'; u.strokeStyle = '#0f3d3e'; u.lineWidth = 2; u.setLineDash([5, 4]);
-      const rx = ox + (c0 - g.c1) * cw, ry = oy + (r0 - g.r1) * ch;
-      u.fillRect(rx, ry, (c1 - c0 + 1) * cw, (r1 - r0 + 1) * ch); u.strokeRect(rx, ry, (c1 - c0 + 1) * cw, (r1 - r0 + 1) * ch); u.restore();
+      u.beginPath(); Q(u, c0 - .5, r0 - .5, c1 + .5, r1 + .5); u.fill(); u.stroke(); u.restore();
     }
   }
   // 手書き
@@ -1066,9 +1107,13 @@ function draw(){
     u.strokeRect(tx + Math.min(a.x, b.x) * s, ty + a.y * s, Math.abs(b.x - a.x) * s, settings.textSize * 1.4 * s); u.restore();
   }
   positionEditor();
-  if (S.calib?.p1) {
-    const p = S.calib.p1, X = tx + p.x * s, Y = ty + p.y * s;
-    u.save(); u.strokeStyle = '#ff2d55'; u.lineWidth = 2; u.beginPath(); u.arc(X, Y, 10, 0, Math.PI * 2); u.moveTo(X - 16, Y); u.lineTo(X + 16, Y); u.moveTo(X, Y - 16); u.lineTo(X, Y + 16); u.stroke(); u.restore();
+  if (S.calib?.pts?.length) { // 位置合わせでタップした点と、四隅を結ぶ線
+    const P = S.calib.pts.map(p => [tx + p.x * s, ty + p.y * s]);
+    u.save(); u.strokeStyle = '#ff2d55'; u.lineWidth = 2;
+    if (P.length > 1) { u.setLineDash([6, 4]); u.beginPath(); P.forEach(([X, Y], i) => i ? u.lineTo(X, Y) : u.moveTo(X, Y)); if (P.length === 4) u.closePath(); u.stroke(); u.setLineDash([]); }
+    u.font = 'bold 13px system-ui'; u.fillStyle = '#ff2d55';
+    P.forEach(([X, Y], i) => { u.beginPath(); u.arc(X, Y, 10, 0, Math.PI * 2); u.moveTo(X - 16, Y); u.lineTo(X + 16, Y); u.moveTo(X, Y - 16); u.lineTo(X, Y + 16); u.stroke(); u.fillText('①②③④'[i], X + 12, Y - 12); });
+    u.restore();
   }
 }
 
@@ -1076,36 +1121,58 @@ function draw(){
 let bannerAct = null;
 function showBanner(t, btn = '中止', act = null){ $('bannerText').textContent = t; $('bannerBtn').textContent = btn; bannerAct = act; $('banner').classList.remove('hide'); }
 function hideBanner(){ $('banner').classList.add('hide'); bannerAct = null; }
-$('bannerBtn').onclick = () => { const a = bannerAct; if (S.calib) { S.calib = null; requestDraw(); } hideBanner(); if (a) a(); };
+$('bannerBtn').onclick = () => { const a = bannerAct; if (S.calib && a) { a(); return; } if (S.calib) { S.calib = null; requestDraw(); } hideBanner(); if (a) a(); };
 
 /* ---------- 位置合わせ ---------- */
+const CAL_STEPS = [
+  {name:'左上', msg:'① 図案の左上の角のマスの中心をタップしてください', corner:[0, 0]},
+  {name:'右上', msg:'② 右上の角のマスの中心をタップしてください', corner:[1, 0]},
+  {name:'右下', msg:'③ 右下の角のマスの中心をタップしてください', corner:[1, 1]},
+  {name:'左下', msg:'④ 左下の角のマスの中心をタップしてください', corner:[0, 1]}];
+function zoomCorner([fx, fy]){ // 四隅をタップしやすいように、ページの角のあたりを拡大する
+  const s = Math.min(maxS, Math.max(Math.min(S.W / S.pw, S.H / S.ph) * 2.2, minS()));
+  const px = fx ? S.pw * 0.8 : S.pw * 0.2, py = fy ? S.ph * 0.8 : S.ph * 0.2;
+  S.V = {s, tx:S.W / 2 - px * s, ty:S.H / 2 - py * s}; clampView(); S.hi = null; requestDraw(); scheduleHi();
+}
+function calibStep(){
+  const st = CAL_STEPS[S.calib.pts.length];
+  showBanner(st.msg + '（拡大・移動してから正確にタップ）', S.calib.pts.length ? '1つ戻る' : '中止', S.calib.pts.length ? () => { S.calib.pts.pop(); if (S.calib.pts.length < 3) delete S.calib.c2; if (!S.calib.pts.length) delete S.calib.c1; setTimeout(calibStep); } : null);
+  if (settings.calZoom !== false) zoomCorner(st.corner);
+  requestDraw();
+}
 function startCalib(){
   if (!isPdfPage()) return;
-  S.calib = {step:1}; setTool('pan', true);
-  showBanner('① 図案の左上の角のマスをタップしてください（拡大すると正確に合わせられます）');
-  requestDraw();
+  S.calib = {pts:[]}; setTool('pan', true);
+  calibStep();
 }
 $('calBtn').onclick = startCalib;
 async function calibTap(p){
-  if (S.calib.step === 1) {
-    S.calib.p1 = p; requestDraw();
-    const prev = cal();
+  const C = S.calib, i = C.pts.length, prev = cal();
+  C.pts.push(p); requestDraw();
+  if (i === 0) {
     const r = await dialog({title:'左上のマスの番号', msg:'図案の端に書かれた番号を見て、このマスの列と行を入力してください。', fields:[{name:'c', label:'列（横）', value:prev?.c1 ?? 1}, {name:'r', label:'行（縦）', value:prev?.r1 ?? 1}], ok:'次へ'});
-    if (!r) { S.calib.p1 = null; requestDraw(); return; }
-    Object.assign(S.calib, {c1:r.c, r1:r.r, step:2});
-    showBanner('② 図案の右下の角のマスをタップしてください');
-  } else {
-    const r = await dialog({title:'右下のマスの番号', fields:[{name:'c', label:'列（横）', value:cal()?.c2 ?? S.calib.c1 + 69}, {name:'r', label:'行（縦）', value:cal()?.r2 ?? S.calib.r1 + 89}], ok:'決定'});
-    if (!r) return;
-    if (!(r.c > S.calib.c1 && r.r > S.calib.r1)) { toast('右下のマスは、左上より大きい番号にしてください'); return; }
-    const p1 = S.calib.p1;
-    pg().cal = {x1:p1.x, y1:p1.y, c1:S.calib.c1, r1:S.calib.r1, x2:p.x, y2:p.y, c2:r.c, r2:r.r};
-    S.calib = null; hideBanner(); S.showGrid = true; $('gridBtn').setAttribute('aria-pressed', 'true');
-    pruneMarks(); scheduleSave(); requestDraw();
-    await editOverlap(true);
-    setTool('plan');
-    toast('位置合わせができました。青い線がマスに合っているか確認してください');
+    if (!S.calib) return;
+    if (!r) { C.pts.pop(); requestDraw(); return; }
+    C.c1 = r.c; C.r1 = r.r;
+  } else if (i === 2) {
+    const r = await dialog({title:'右下のマスの番号', fields:[{name:'c', label:'列（横）', value:prev?.c2 ?? C.c1 + 69}, {name:'r', label:'行（縦）', value:prev?.r2 ?? C.r1 + 89}], ok:'次へ'});
+    if (!S.calib) return;
+    if (!r) { C.pts.pop(); requestDraw(); return; }
+    if (!(r.c > C.c1 && r.r > C.r1)) { C.pts.pop(); requestDraw(); toast('右下のマスは、左上より大きい番号にしてください'); return; }
+    C.c2 = r.c; C.r2 = r.r;
   }
+  if (C.pts.length < 4) { calibStep(); return; }
+  const cand = {c1:C.c1, r1:C.r1, c2:C.c2, r2:C.r2, q:C.pts.map(p => [Math.round(p.x * 100) / 100, Math.round(p.y * 100) / 100])};
+  // 四隅の並びがねじれていないか（線が交差していないか）確認する
+  const q = cand.q, cr = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const sg = [0, 1, 2, 3].map(j => Math.sign(cr(q[j], q[(j + 1) % 4], q[(j + 2) % 4])));
+  if (!sg.every(v => v === sg[0] && v !== 0)) { C.pts.pop(); toast('四隅の位置がねじれています。④の左下をもう一度タップしてください'); calibStep(); return; }
+  pg().cal = cand;
+  S.calib = null; hideBanner(); S.showGrid = true; $('gridBtn').setAttribute('aria-pressed', 'true');
+  fit(); pruneMarks(); scheduleSave(); requestDraw();
+  await editOverlap(true);
+  setTool('plan');
+  toast('位置合わせができました。青い線がマスに合っているか確認してください');
 }
 function pruneMarks(){ const g = cal(); for (const key of [...S.marks.keys()]) { const [c, r] = key.split(',').map(Number); if (c < g.c1 || c > g.c2 || r < g.r1 || r > g.r2) S.marks.delete(key); } updateProgress(); }
 async function editOverlap(first){
@@ -1656,12 +1723,13 @@ const featCache = new Map();
 async function cellFeats(){
   const pid = S.entry.id, g = geo(), key = pid + JSON.stringify(pg().cal);
   if (featCache.has(key)) return featCache.get(key);
-  const k = Math.min(28 / g.cw, Math.sqrt(14e6 / (S.pw * S.ph)));
+  const k = Math.min(28 / Math.min(g.cw, g.ch), Math.sqrt(14e6 / (S.pw * S.ph)));
   const vp = S.page.getViewport({scale:k}), cv = document.createElement('canvas'); cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
   const x = cv.getContext('2d', {willReadFrequently:true}); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height);
   await S.page.render({canvasContext:x, canvas:cv, viewport:vp}).promise;
-  const gx0 = Math.max(0, Math.floor((g.x1 - g.cw) * k)), gy0 = Math.max(0, Math.floor((g.y1 - g.ch) * k));
-  const gx1 = Math.min(cv.width, Math.ceil((g.x2 + g.cw) * k)), gy1 = Math.min(cv.height, Math.ceil((g.y2 + g.ch) * k));
+  const cor = [g.p(g.c1 - 1, g.r1 - 1), g.p(g.c2 + 1, g.r1 - 1), g.p(g.c2 + 1, g.r2 + 1), g.p(g.c1 - 1, g.r2 + 1)];
+  const gx0 = Math.max(0, Math.floor(Math.min(...cor.map(q => q[0])) * k)), gy0 = Math.max(0, Math.floor(Math.min(...cor.map(q => q[1])) * k));
+  const gx1 = Math.min(cv.width, Math.ceil(Math.max(...cor.map(q => q[0])) * k)), gy1 = Math.min(cv.height, Math.ceil(Math.max(...cor.map(q => q[1])) * k));
   const img = x.getImageData(gx0, gy0, gx1 - gx0, gy1 - gy0), W = img.width, H = img.height, D = img.data;
   const lum = new Float32Array(W * H); for (let i = 0; i < lum.length; i++) lum[i] = 1 - (0.299 * D[i * 4] + 0.587 * D[i * 4 + 1] + 0.114 * D[i * 4 + 2]) / 255;
   cv.width = cv.height = 0;
@@ -1670,11 +1738,13 @@ async function cellFeats(){
   for (let y = 0; y < H; y++) { let row = 0; for (let x = 0; x < W; x++) { row += lum[y * W + x]; SA[(y + 1) * (W + 1) + x + 1] = SA[y * (W + 1) + x + 1] + row; } }
   const area = (xa, ya, xb, yb) => { xa = Math.max(0, Math.min(W, Math.round(xa))); xb = Math.max(xa + 1, Math.min(W, Math.round(xb))); ya = Math.max(0, Math.min(H, Math.round(ya))); yb = Math.max(ya + 1, Math.min(H, Math.round(yb))); return (SA[yb * (W + 1) + xb] - SA[ya * (W + 1) + xb] - SA[yb * (W + 1) + xa] + SA[ya * (W + 1) + xa]) / ((xb - xa) * (yb - ya)); };
   for (let r = g.r1; r <= g.r2; r++) for (let c = g.c1; c <= g.c2; c++) {
-    const cx = (g.x1 + (c - g.c1) * g.cw) * k - gx0, cy = (g.y1 + (r - g.r1) * g.ch) * k - gy0;
-    const hw = g.cw * k / 2 * 0.8, hh = g.ch * k / 2 * 0.8, f = new Float32Array(F * F);
+    // マスの中の 16×16 の点を、傾き・ゆがみに沿って取り出す（マスの中央 0.8 の範囲）
+    const f = new Float32Array(F * F), L = (u, v) => { const [px, py] = g.p(u, v); return [px * k - gx0, py * k - gy0]; };
+    const a0 = L(c - .5, r - .5), a1 = L(c + .5, r - .5), a3 = L(c - .5, r + .5);
+    const bw = Math.hypot(a1[0] - a0[0], a1[1] - a0[1]) * 0.8 / F / 2, bh = Math.hypot(a3[0] - a0[0], a3[1] - a0[1]) * 0.8 / F / 2;
     for (let j = 0; j < F; j++) for (let i = 0; i < F; i++) {
-      const X0 = cx - hw + i * 2 * hw / F, Y0 = cy - hh + j * 2 * hh / F;
-      f[j * F + i] = area(X0, Y0, X0 + 2 * hw / F, Y0 + 2 * hh / F);
+      const [X, Y] = L(c - .4 + (i + .5) * 0.8 / F, r - .4 + (j + .5) * 0.8 / F);
+      f[j * F + i] = area(X - bw, Y - bh, X + bw, Y + bh);
     }
     suppressLines(f, F);
     feats.set(c + ',' + r, f);
@@ -1991,12 +2061,17 @@ async function paintThumb(cv, E){
     for (const st of P.ink || []) if (st.t === 'img') await loadImg(st.id);
     drawImages(x, P.ink || [], s, 0, 0, cv.width, cv.height);
     if (P.cal && P.marks) {
-      const c = P.cal, cw = (c.x2 - c.x1) / (c.c2 - c.c1), ch = (c.y2 - c.y1) / (c.r2 - c.r1);
+      const T = gridT(P.cal), sc = (px, py) => [px * s, py * s];
       x.globalAlpha = settings.alpha; x.globalCompositeOperation = 'multiply';
-      for (const [key, v] of Object.entries(E.id === S.entry?.id ? Object.fromEntries(S.marks) : P.marks)) { const [cc, rr] = key.split(',').map(Number); x.fillStyle = v === 2 ? settings.done : settings.plan; x.fillRect((c.x1 + (cc - c.c1 - .5) * cw) * s, (c.y1 + (rr - c.r1 - .5) * ch) * s, cw * s + .5, ch * s + .5); }
+      for (const st of [1, 2]) {
+        x.fillStyle = st === 2 ? settings.done : settings.plan; x.beginPath();
+        for (const [key, v] of Object.entries(E.id === S.entry?.id ? Object.fromEntries(S.marks) : P.marks)) if (v === st) { const [cc, rr] = key.split(',').map(Number); quadPath(x, T, cc - .5, rr - .5, cc + .5, rr + .5, sc); }
+        x.fill();
+      }
       x.globalAlpha = 1; x.globalCompositeOperation = 'source-over';
-      x.strokeStyle = settings.park; x.lineWidth = 1;
-      for (const key of Object.keys(E.id === S.entry?.id ? Object.fromEntries(S.park) : (P.park || {}))) { const [cc, rr] = key.split(',').map(Number); x.strokeRect((c.x1 + (cc - c.c1 - .5) * cw) * s, (c.y1 + (rr - c.r1 - .5) * ch) * s, cw * s, ch * s); }
+      x.strokeStyle = settings.park; x.lineWidth = 1; x.beginPath();
+      for (const key of Object.keys(E.id === S.entry?.id ? Object.fromEntries(S.park) : (P.park || {}))) { const [cc, rr] = key.split(',').map(Number); quadPath(x, T, cc - .5, rr - .5, cc + .5, rr + .5, sc); }
+      x.stroke();
     }
     if (P.ink) { x.save(); x.globalCompositeOperation = 'multiply'; drawInkList(x, x, P.ink, s, 0, 0, cv.width, cv.height); x.restore(); }
   } catch (e) {}
@@ -2069,23 +2144,23 @@ $('pdfBtn').onclick = async () => {
       const D = E.id === S.entry.id ? {...pg(), marks:Object.fromEntries(S.marks), park:Object.fromEntries(S.park)} : (S.proj.pages[E.id] || {});
       const rect = (x0, y0, x1, y1, col, op) => { const a = conv(x0, y0), b = conv(x1, y1); page.drawRectangle({x:Math.min(a.x, b.x), y:Math.min(a.y, b.y), width:Math.abs(b.x - a.x), height:Math.abs(b.y - a.y), color:col, opacity:op, blendMode:PL.BlendMode.Multiply}); };
       if (D.cal && D.marks) { // 横に続くマスはまとめて1つの四角にする
-        const c = D.cal, cw = (c.x2 - c.x1) / (c.c2 - c.c1), ch = (c.y2 - c.y1) / (c.r2 - c.r1), M = D.marks;
+        const c = gridT(D.cal), M = D.marks, cw = c.cw, ch = c.ch;
+        // マスの範囲を、ゆがみに合わせた四角形として書き出す（SVGのパスは上下が逆になるので y に - を付ける）
+        const qpath = (u0, v0, u1, v1) => [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map(([uu, vv], i) => { const q = conv(...c.p(uu, vv)); return (i ? 'L' : 'M') + q.x.toFixed(2) + ' ' + (-q.y).toFixed(2); }).join(' ') + ' Z';
         for (let rr = c.r1; rr <= c.r2; rr++) {
           let cc = c.c1;
           while (cc <= c.c2) {
             const v = M[cc + ',' + rr]; if (!v) { cc++; continue; }
             let e2 = cc; while (e2 + 1 <= c.c2 && M[(e2 + 1) + ',' + rr] === v) e2++;
-            rect(c.x1 + (cc - c.c1 - .5) * cw, c.y1 + (rr - c.r1 - .5) * ch, c.x1 + (e2 - c.c1 + .5) * cw, c.y1 + (rr - c.r1 + .5) * ch, hexRgb(PL, v === 2 ? settings.done : settings.plan), settings.alpha);
+            page.drawSvgPath(qpath(cc - .5, rr - .5, e2 + .5, rr + .5), {x:0, y:0, color:hexRgb(PL, v === 2 ? settings.done : settings.plan), opacity:settings.alpha, blendMode:PL.BlendMode.Multiply});
             cc = e2 + 1;
           }
         }
         const pc = hexRgb(PL, settings.park);
         for (const key of Object.keys(D.park || {})) {
-          const [cc, rr] = key.split(',').map(Number), X = c.x1 + (cc - c.c1 - .5) * cw, Y = c.y1 + (rr - c.r1 - .5) * ch, lw = Math.min(cw, ch) * 0.12;
-          const a = conv(X + lw / 2, Y + lw / 2), b = conv(X + cw - lw / 2, Y + ch - lw / 2);
-          page.drawRectangle({x:Math.min(a.x, b.x), y:Math.min(a.y, b.y), width:Math.abs(b.x - a.x), height:Math.abs(b.y - a.y), borderColor:pc, borderWidth:lw});
-          const q = conv(X + cw * 0.6, Y), q2 = conv(X + cw, Y + ch * 0.4);
-          page.drawRectangle({x:Math.min(q.x, q2.x), y:Math.min(q.y, q2.y), width:Math.abs(q2.x - q.x), height:Math.abs(q2.y - q.y), color:pc});
+          const [cc, rr] = key.split(',').map(Number), lw = Math.min(cw, ch) * 0.12;
+          page.drawSvgPath(qpath(cc - .44, rr - .44, cc + .44, rr + .44), {x:0, y:0, borderColor:pc, borderWidth:lw});
+          page.drawSvgPath(qpath(cc + .1, rr - .5, cc + .5, rr - .1), {x:0, y:0, color:pc});
         }
       }
       for (const v of Object.values(D.tm || {})) for (const [rx, ry, rw, rh] of v.r) rect(rx, ry, rx + rw, ry + rh, hexRgb(PL, v.st === 2 ? settings.done : settings.plan), settings.alpha);
