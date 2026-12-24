@@ -22,6 +22,7 @@ button{cursor:pointer}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .hide{display:none!important}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+#dlgMsg{white-space:pre-line}
 </style>
 </head>
 <body>
@@ -314,15 +315,64 @@ const DB = {
           const t = d.transaction(store, mode); const req = fn(t.objectStore(store));
           t.oncomplete = () => res(req ? req.result : undefined); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
         });
-      } catch (e) { idbOk = false; showStoreWarning(); }
+      } catch (e) {
+        if (this.db) throw e; // 保存先は開けたのに失敗した（容量不足など）：エラーとして伝える
+        idbOk = false; showStoreWarning();
+      }
     }
     const r = fn(null); return r ? r.result : undefined;
   },
   get(st, k){ return this.run(st, 'readonly', s => s ? s.get(k) : {result: mem[st].get(k)}); },
   put(st, v, k){ return this.run(st, 'readwrite', s => s ? (k === undefined ? s.put(v) : s.put(v, k)) : (mem[st].set(k === undefined ? v.id : k, v), null)); },
   del(st, k){ return this.run(st, 'readwrite', s => s ? s.delete(k) : (mem[st].delete(k), null)); },
-  all(st){ return this.run(st, 'readonly', s => s ? s.getAll() : {result:[...mem[st].values()]}); }
+  all(st){ return this.run(st, 'readonly', s => s ? s.getAll() : {result:[...mem[st].values()]}); },
+  keys(st){ return this.run(st, 'readonly', s => s ? s.getAllKeys() : {result:[...mem[st].keys()]}); },
+  /* PDFなどのファイル。大きなファイルは 8MB ずつに分けて保存する（古いSafariは保存のときにファイル全体をメモリに読み込むことがあるため） */
+  async putFile(k, blob){
+    await this.delFile(k);
+    const CH = 8 << 20;
+    if (!idbOk || blob.size <= CH * 2) return this.put('files', blob, k);
+    const n = Math.ceil(blob.size / CH);
+    for (let i = 0; i < n; i++) await this.put('files', new Blob([await blob.slice(i * CH, (i + 1) * CH).arrayBuffer()]), k + '#' + i);
+    await this.put('files', {chunks:n, size:blob.size, type:blob.type || 'application/pdf'}, k); // 全部保存できてから目印を置く
+  },
+  async getFile(k){
+    const v = await this.get('files', k);
+    if (!v) return null;
+    if (v instanceof Blob) return v;
+    if (!v.chunks) return null;
+    const parts = []; for (let i = 0; i < v.chunks; i++) { const c = await this.get('files', k + '#' + i); if (!c) return null; parts.push(c); }
+    return new Blob(parts, {type:v.type});
+  },
+  async delFile(k){
+    const v = await this.get('files', k);
+    if (v && !(v instanceof Blob) && v.chunks) for (let i = 0; i < v.chunks; i++) await this.del('files', k + '#' + i);
+    await this.del('files', k);
+  }
 };
+/* 読み込みの途中でアプリが止まったとき（メモリ不足でブラウザが読み込み直したときなど）に、どこで止まったかを次に開いたときに伝える */
+const CRUMB = 'gridnote-crumb';
+const CRUMB_STEP = {check:'ファイルの確認', open:'PDFの情報の読み取り', save:'端末への保存', parse:'ページの構造の読み取り', decode:'画像の展開', render:'ページの描画', full:'ページの描画（画像をPDFの部品で展開）'};
+function crumb(step, info = {}){ try { const c = JSON.parse(localStorage.getItem(CRUMB) || '{}'); localStorage.setItem(CRUMB, JSON.stringify({...c, ...info, step, t:Date.now()})); } catch (e) {} }
+function crumbClear(){ try { localStorage.removeItem(CRUMB); } catch (e) {} }
+addEventListener('pagehide', crumbClear); // 自分で閉じた・再読み込みしたときは「止まった」とは扱わない（ブラウザが落ちたときはこの合図が来ない）
+function crumbTake(){ try { const c = JSON.parse(localStorage.getItem(CRUMB) || 'null'); localStorage.removeItem(CRUMB); return c && Date.now() - c.t < 30 * 60e3 ? c : null; } catch (e) { return null; } }
+// どの図案・ノートからも使われていないPDFを片付ける（読み込みの途中で止まったときに残ったものなど）
+async function cleanupFiles(){
+  try {
+    const keys = await DB.keys('files'), used = new Set();
+    for (const p of await DB.all('projects')) { used.add(p.id); for (const sr of projSrcs(p)) used.add(sr.key); }
+    const meta = new Map();
+    for (const k of keys) { const base = String(k).replace(/#\d+$/, ''); if (!meta.has(base)) meta.set(base, []); meta.get(base).push(k); }
+    let freed = 0;
+    for (const [base, list] of meta) {
+      if (/^(tpl|img):/.test(base) || used.has(base)) continue;
+      for (const k of list) await DB.del('files', k);
+      freed++;
+    }
+    if (freed) console.info('cleanup files', freed);
+  } catch (e) { console.warn(e); }
+}
 function showStoreWarning(){ $('storeNote').textContent = 'この環境ではブラウザ内に保存できないため、ページを閉じると内容が消えます。バックアップを書き出して保管してください。'; }
 
 /* ---------- 共通UI ---------- */
@@ -428,7 +478,7 @@ $('cards').addEventListener('click', async e => {
   }
   if (b.dataset.act === 'del') {
     const r = await dialog({title:'削除しますか？', msg:`「${p.name}」と、付けた印や手書きがすべて削除されます。元に戻せません。`, ok:'削除する', danger:true});
-    if (r) { await DB.del('projects', p.id); for (const sr of projSrcs(p)) await DB.del('files', sr.key); await DB.del('files', p.id); await loadProjects(); toast('削除しました'); }
+    if (r) { await DB.del('projects', p.id); for (const sr of projSrcs(p)) await DB.delFile(sr.key); await DB.delFile(p.id); await loadProjects(); toast('削除しました'); }
   }
 });
 
@@ -680,7 +730,7 @@ class PdfLite { // PDFの構造を、必要な部分だけ読む
 const liteCache = new Map(); // PDFごとの構造（ページを移るたびに読み直さない）
 async function fastInfo(key, n){
   try {
-    if (!liteCache.has(key)) liteCache.set(key, (async () => { const b = await DB.get('files', key); if (!b) throw new Error('nofile'); const L = new PdfLite(b); await L.init(); return L; })());
+    if (!liteCache.has(key)) liteCache.set(key, (async () => { const b = await DB.getFile(key); if (!b) throw new Error('nofile'); const L = new PdfLite(b); await L.init(); return L; })());
     const L = await liteCache.get(key);
     const r = await L.bigImages(n);
     if (!r || !r.imgs.length) return null;
@@ -723,13 +773,14 @@ async function importPdfFiles(files, keyFor){
     const f = files[i];
     if (files.length > 1) toast(`PDFを読み込んでいます（${i + 1}／${files.length}）…`, 60000);
     try {
-      await checkPdfFile(f);
-      const {task, doc} = await openPdf(f); const n = doc.numPages; task.destroy();
+      const info = {file:f.name, size:f.size};
+      crumb('check', info); await checkPdfFile(f);
+      crumb('open'); const {task, doc} = await openPdf(f); const n = doc.numPages; task.destroy();
       const key = keyFor(srcs.length);
-      await DB.put('files', f, key);
+      crumb('save'); await DB.putFile(key, f);
       srcs.push({key, name:f.name.replace(/\.pdf$/i, ''), pages:n});
       for (let k = 0; k < n; k++) list.push({id:uid('g'), k:'pdf', n:k, src:key});
-    } catch (err) { console.error(err); errs.push(pdfErrorText(err)); }
+    } catch (err) { console.error(err); errs.push(pdfErrorText(err)); crumbClear(); }
   }
   return {srcs, list, errs};
 }
@@ -789,7 +840,7 @@ function makeTplEntry(v, ori, n = 0){
 }
 async function getTplImg(id){
   if (tplImgs.has(id)) return tplImgs.get(id);
-  const b = await DB.get('files', 'tpl:' + id); if (!b) return null;
+  const b = await DB.getFile('tpl:' + id); if (!b) return null;
   const img = await createImageBitmap(b); tplImgs.set(id, img); return img;
 }
 // ページの背景になるもの（自作テンプレートなら、その元の背景と固定の書き込み）
@@ -801,7 +852,7 @@ function bgOf(E){
 const tplDocs = new Map();
 async function getTplDoc(id){
   if (tplDocs.has(id)) return tplDocs.get(id);
-  const b = await DB.get('files', 'tpl:' + id); if (!b) return null;
+  const b = await DB.getFile('tpl:' + id); if (!b) return null;
   const {doc} = await openPdf(b);
   tplDocs.set(id, doc); return doc;
 }
@@ -832,7 +883,7 @@ async function registerTemplate(){
     }
     const r = await dialog({title:'テンプレートの名前', fields:[{name:'name', label:'名前', type:'text', value:f.name.replace(/\.[^.]+$/, ''), full:true}], ok:'登録'});
     if (!r) return null;
-    const id = uid('t'); await DB.put('files', blob, 'tpl:' + id);
+    const id = uid('t'); await DB.putFile('tpl:' + id, blob);
     templates.push({id, name:r.name.trim() || 'テンプレート', w, h, kind, pages}); await DB.put('meta', templates, 'templates');
     toast('テンプレートを登録しました。「ページを追加」や「新しいノート」で使えます');
     return id;
@@ -906,10 +957,10 @@ async function buildBackup(list, withFiles, full){
   const items = [];
   if (withFiles) {
     const add = (name, blob) => { items.push({name, blob}); return name; };
-    for (const p of list) for (const sr of projSrcs(p)) { const f = await DB.get('files', sr.key); if (f) out.files[sr.key] = {z:add(`pdf/${sr.key}.pdf`, f)}; }
-    for (const t of tpls) if (t.kind !== 'page') { const f = await DB.get('files', 'tpl:' + t.id); if (f) out.tplFiles[t.id] = {t:f.type, z:add(`template/${t.id}`, f)}; }
+    for (const p of list) for (const sr of projSrcs(p)) { const f = await DB.getFile(sr.key); if (f) out.files[sr.key] = {z:add(`pdf/${sr.key}.pdf`, f)}; }
+    for (const t of tpls) if (t.kind !== 'page') { const f = await DB.getFile('tpl:' + t.id); if (f) out.tplFiles[t.id] = {t:f.type, z:add(`template/${t.id}`, f)}; }
     const inkLists = [...list.flatMap(p => Object.values(p.pages || {}).map(pgd => pgd.ink || [])), ...tpls.filter(t => t.kind === 'page').map(t => t.ink || [])];
-    for (const L of inkLists) for (const st of L) if (st.t === 'img' && !out.imgFiles[st.id]) { const f = await DB.get('files', 'img:' + st.id); if (f) out.imgFiles[st.id] = {t:f.type, z:add(`image/${st.id}`, f)}; }
+    for (const L of inkLists) for (const st of L) if (st.t === 'img' && !out.imgFiles[st.id]) { const f = await DB.getFile('img:' + st.id); if (f) out.imgFiles[st.id] = {t:f.type, z:add(`image/${st.id}`, f)}; }
   }
   const json = new Blob([JSON.stringify(out)], {type:'application/json'});
   if (!withFiles) return {blob:json, ext:'json'};
@@ -997,20 +1048,20 @@ $('importFile').addEventListener('change', async e => {
       await DB.put('projects', put);
       for (const [from, to] of keyMap) {
         const fb = fileOf(data.files?.[from], 'application/pdf');
-        if (fb) await DB.put('files', fb, to);
-        else if (from !== to && await DB.get('files', from)) await DB.put('files', await DB.get('files', from), to);
-        else if (!(await DB.get('files', to))) missing++;
+        if (fb) await DB.putFile(to, fb);
+        else if (from !== to && await DB.getFile(from)) await DB.putFile(to, await DB.getFile(from));
+        else if (!(await DB.getFile(to))) missing++;
       }
     }
     if (Array.isArray(data.templates)) {
       for (const t of data.templates) {
         if (typeof t.id !== 'string') continue;
         if (!templates.some(x => x.id === t.id)) templates.push(t);
-        const tf = fileOf(data.tplFiles?.[t.id], 'image/png'); if (tf && !(await DB.get('files', 'tpl:' + t.id))) await DB.put('files', tf, 'tpl:' + t.id);
+        const tf = fileOf(data.tplFiles?.[t.id], 'image/png'); if (tf && !(await DB.getFile('tpl:' + t.id))) await DB.putFile('tpl:' + t.id, tf);
       }
       await DB.put('meta', templates, 'templates');
     }
-    for (const [id, fi] of Object.entries(data.imgFiles || {})) { const fb = fileOf(fi, 'image/png'); if (fb && !(await DB.get('files', 'img:' + id))) await DB.put('files', fb, 'img:' + id); }
+    for (const [id, fi] of Object.entries(data.imgFiles || {})) { const fb = fileOf(fi, 'image/png'); if (fb && !(await DB.getFile('img:' + id))) await DB.putFile('img:' + id, fb); }
     if (data.settings && data.kind !== 'single') { settings = {...settings, ...data.settings}; await saveSettings(); applySwatches(); }
     await loadProjects();
     const parts = [added && `追加${added}件`, replaced && `置き換え${replaced}件`, kept && `この端末のまま${kept}件`].filter(Boolean).join('・');
@@ -1033,14 +1084,14 @@ const isPdfPage = () => S.entry?.k === 'pdf';
 const hasPdfBg = () => !!(S.entry && S.page && S.base);
 
 async function getPdfBlob(p, key = p.id){
-  let blob = await DB.get('files', key);
+  let blob = await DB.getFile(key);
   if (blob) return blob;
   const sr = projSrcs(p).find(x => x.key === key), nm = sr && sr.name !== p.name ? `「${p.name}」の「${sr.name}」` : `「${p.name}」`;
   const r = await dialog({title:'PDFを選んでください', msg:`${nm}のPDFがこの端末にありません。同じPDFファイルを選ぶと、印や手書きをそのまま使えます。`, ok:'ファイルを選ぶ'});
   if (!r) return null;
   const f = await pickFile(''); if (!f) return null;
   try { await checkPdfFile(f); } catch (err) { toast(pdfErrorText(err), 7000); return null; }
-  await DB.put('files', f, key); return f;
+  await DB.putFile(key, f); return f;
 }
 // 図案のPDFは、使うときに1つずつ開く（開いたものは図案を閉じるまで使い回す）
 // lite：大きな画像を描かない設定で開く（その画像は端末で描く）。文字検索などもこちらを使う
@@ -1054,14 +1105,17 @@ function docFor(key, lite = true){
   return S.docs.get(k).then(x => x.doc);
 }
 // 図案のページを、描くための準備をする：{page, fast}（fast があれば画像は端末で描く）
-async function pdfPageFor(E, withImg = true){
-  const key = srcOf(E);
+async function pdfPageFor(E, withImg = true, track = false){
+  const key = srcOf(E), sr = projSrcs(S.proj).find(x => x.key === key);
+  if (track) crumb('parse', {file:sr?.name || S.proj.name, page:E.n + 1, size:0});
   await docFor(key); // PDFがなければ、ここで選び直してもらう
   const info = await fastInfo(key, E.n);
   if (info) {
+    if (track) crumb('decode');
     const fast = withImg ? await decodeFast(info) : [];
-    if (fast) return {page:await (await docFor(key, true)).getPage(E.n + 1), fast, info};
+    if (fast) { if (track) crumb('render'); return {page:await (await docFor(key, true)).getPage(E.n + 1), fast, info}; }
   }
+  if (track) crumb('full');
   return {page:await (await docFor(key, false)).getPage(E.n + 1), fast:null};
 }
 function closeDocs(){ for (const pr of S.docs.values()) pr.then(x => x.task.destroy(), () => {}); S.docs.clear(); textCache.clear(); liteCache.clear(); releaseFast(S.fast); S.fast = null; }
@@ -1078,7 +1132,7 @@ async function openProject(p, pageIdx){
     await DB.put('meta', {id:p.id, page:pageIdx}, 'last');
     await openPage(Math.min(pageIdx, p.pageList.length - 1));
   } catch (err) {
-    console.error(err);
+    console.error(err); crumbClear();
     if (err?.gn) { toast(err.gn); goHome(); return; }
     $('loading').textContent = '開けませんでした。通信状態を確認して、もう一度開いてください。';
   }
@@ -1099,11 +1153,11 @@ async function openPage(i){
   if (E.t === 'page' && !T) toast('このページのテンプレートが見つかりません');
   // 前のページの画像をメモリから片付ける（大きな図案は1ページで100MBを超えることがある）
   if (S.page && S.pageOf !== E) { try { S.page.cleanup(); } catch (e) {} }
-  releaseFast(S.fast); S.fast = null; S.page = null; S.hi = null;
+  releaseFast(S.fast); S.fast = null; S.page = null; S.hi = null; S.base = null;
   let srcPage = null, fast = null;
-  if (E.k === 'pdf') ({page:srcPage, fast} = await pdfPageFor(E));
+  if (E.k === 'pdf') ({page:srcPage, fast} = await pdfPageFor(E, true, true));
   else if (B.t === 'pdf') { const td = await getTplDoc(B.tpl); if (td) srcPage = await td.getPage(Math.min(B.n || 0, td.numPages - 1) + 1); }
-  if (S.entry !== E) { releaseFast(fast); return; } // 読み込み中に別のページに移った
+  if (S.entry !== E) { releaseFast(fast); crumbClear(); return; } // 読み込み中に別のページに移った
   S.pageOf = E; S.fast = fast;
   if (srcPage) {
     S.page = srcPage;
@@ -1114,6 +1168,7 @@ async function openPage(i){
     bc.width = Math.ceil(bvp.width); bc.height = Math.ceil(bvp.height);
     await paintPage(bc.getContext('2d'), S.page, bvp, S.fast).promise;
     S.base = bc;
+    crumbClear();
   } else {
     S.page = null; S.base = null; S.pw = E.w; S.ph = E.h;
     S.tplImg = B.t === 'img' ? await getTplImg(B.img) : null;
@@ -1344,7 +1399,7 @@ function drawInkList(xPen, xHl, list, s, tx, ty, W, H, skip){
 const imgCache = new Map();
 function loadImg(id){
   if (imgCache.has(id)) return imgCache.get(id);
-  const p = DB.get('files', 'img:' + id).then(b => b ? createImageBitmap(b) : null).then(bm => { imgCache.set(id, bm); requestDraw(); return bm; }).catch(() => { imgCache.set(id, null); return null; });
+  const p = DB.getFile('img:' + id).then(b => b ? createImageBitmap(b) : null).then(bm => { imgCache.set(id, bm); requestDraw(); return bm; }).catch(() => { imgCache.set(id, null); return null; });
   imgCache.set(id, p); return p;
 }
 function drawImages(x, list, s, tx, ty, W, H){
@@ -2337,7 +2392,7 @@ async function insertImage(file){
     const c = document.createElement('canvas'); c.width = cw; c.height = ch; c.getContext('2d').drawImage(bm, 0, 0, cw, ch);
     const png = file.type === 'image/png' || file.type === 'image/gif';
     const blob = await new Promise(r => c.toBlob(r, png ? 'image/png' : 'image/jpeg', 0.9));
-    const id = uid('i'); await DB.put('files', blob, 'img:' + id);
+    const id = uid('i'); await DB.putFile('img:' + id, blob);
     imgCache.set(id, await createImageBitmap(blob));
     const ar = cw / ch, vw = Math.min(S.pw, S.W / S.V.s), w = Math.min(S.pw * 0.6, vw * 0.6), h = w / ar;
     const cx = (S.W / 2 - S.V.tx) / S.V.s, cy = (S.H / 2 - S.V.ty) / S.V.s;
@@ -2422,7 +2477,7 @@ $('gal').addEventListener('click', async e => {
     const r = await dialog({title:`テンプレート「${t.name}」を削除しますか？`, msg:'このテンプレートを使っているページは、背景が白紙になります。元に戻せません。', ok:'削除する', danger:true});
     if (!r) return;
     templates = templates.filter(x => x !== t); await DB.put('meta', templates, 'templates');
-    if (t.kind !== 'page') await DB.del('files', 'tpl:' + t.id);
+    if (t.kind !== 'page') await DB.delFile('tpl:' + t.id);
     tplDocs.delete(t.id); tplImgs.delete(t.id); renderGallery(); return;
   }
   const card = e.target.closest('.tcard[data-id]'); if (!card) return;
@@ -2509,7 +2564,7 @@ $('pageList').addEventListener('click', async e => {
     const gone = L[i]; delete S.proj.pages[gone.id]; L.splice(i, 1);
     if (gone.k === 'pdf' && S.proj.srcs && !L.some(E => E.k === 'pdf' && srcOf(E) === srcOf(gone))) { // どのページも使わなくなったPDFは端末から消す
       const key = srcOf(gone); S.proj.srcs = S.proj.srcs.filter(x => x.key !== key);
-      if (key !== S.proj.id) await DB.del('files', key);
+      if (key !== S.proj.id) await DB.delFile(key);
       S.proj.hasPdf = S.proj.srcs.length > 0;
     }
   }
@@ -2560,7 +2615,7 @@ $('pdfBtn').onclick = async () => {
         const vp = (await (await docFor(srcOf(E))).getPage(E.n + 1)).getViewport({scale:1});
         conv = (x, y) => { const q = vp.convertToPdfPoint(x, y); return {x:q[0], y:q[1]}; };
       } else if (tdoc) { // PDFテンプレートのページは、元のPDFのまま取り込む
-        if (!tplSrc.has(B.tpl)) tplSrc.set(B.tpl, await PL.PDFDocument.load(await (await DB.get('files', 'tpl:' + B.tpl)).arrayBuffer(), {ignoreEncryption:true}));
+        if (!tplSrc.has(B.tpl)) tplSrc.set(B.tpl, await PL.PDFDocument.load(await (await DB.getFile('tpl:' + B.tpl)).arrayBuffer(), {ignoreEncryption:true}));
         const n = Math.min(B.n || 0, tdoc.numPages - 1);
         const [cp] = await out.copyPages(tplSrc.get(B.tpl), [n]); page = out.addPage(cp);
         const vp = (await tdoc.getPage(n + 1)).getViewport({scale:1});
@@ -2568,7 +2623,7 @@ $('pdfBtn').onclick = async () => {
       } else {
         page = out.addPage([E.w, E.h]); conv = (x, y) => ({x, y:E.h - y});
         if (B.t === 'img') {
-          if (!embedded.has(B.img)) { const b = await DB.get('files', 'tpl:' + B.img); if (b) { const bytes = new Uint8Array(await b.arrayBuffer()); embedded.set(B.img, b.type === 'image/jpeg' ? await out.embedJpg(bytes) : await out.embedPng(bytes)); } }
+          if (!embedded.has(B.img)) { const b = await DB.getFile('tpl:' + B.img); if (b) { const bytes = new Uint8Array(await b.arrayBuffer()); embedded.set(B.img, b.type === 'image/jpeg' ? await out.embedJpg(bytes) : await out.embedPng(bytes)); } }
           const im = embedded.get(B.img); if (im) page.drawImage(im, {x:0, y:0, width:E.w, height:E.h});
         } else {
           const P = tplPattern(B.t);
@@ -2602,7 +2657,7 @@ $('pdfBtn').onclick = async () => {
       for (const v of Object.values(D.tm || {})) for (const [rx, ry, rw, rh] of v.r) rect(rx, ry, rx + rw, ry + rh, hexRgb(PL, v.st === 2 ? settings.done : settings.plan), settings.alpha);
       const inkAll = [...(fixed || []), ...(D.ink || [])];
       for (const st of inkAll.filter(x => x.t === 'img')) { // 貼り付けた画像
-        const b = await DB.get('files', 'img:' + st.id); if (!b) continue;
+        const b = await DB.getFile('img:' + st.id); if (!b) continue;
         const bytes = new Uint8Array(await b.arrayBuffer());
         const im = b.type === 'image/jpeg' ? await out.embedJpg(bytes) : await out.embedPng(bytes);
         const a = conv(Math.min(st.a[0], st.a[2]), Math.min(st.a[1], st.a[3])), c2 = conv(Math.max(st.a[0], st.a[2]), Math.max(st.a[1], st.a[3]));
@@ -2737,9 +2792,16 @@ async function start(){
   applySwatches();
   await loadTemplates();
   try { lastPages = (await DB.get('meta', 'lastPages')) || {}; } catch (e) {}
+  const stopped = crumbTake();
+  await cleanupFiles();
   await loadProjects();
   try { if (navigator.storage?.persisted && !(await navigator.storage.persisted()) && projects.length) await navigator.storage.persist(); } catch (e) {}
   renderPersist();
+  if (stopped) { // 前回、読み込みの途中で止まった：同じページを自動で開くとまた止まるので、一覧のままにして知らせる
+    const what = `「${stopped.file || 'PDF'}」${stopped.size ? `（${(stopped.size / 1048576).toFixed(0)}MB）` : ''}${stopped.page ? `の${stopped.page}ページ` : ''}`;
+    dialog({title:'前回、読み込みの途中で止まりました', msg:`${what}の「${CRUMB_STEP[stopped.step] || stopped.step}」の途中で、アプリが止まったようです。端末のメモリが足りなかった可能性があります。\n\n他のアプリやSafariのタブを閉じてから、もう一度試してください。続けて止まる場合は、この画面の内容（止まった段階：${stopped.step}）を作者に伝えてください。`, ok:'OK', cancel:''});
+    return;
+  }
   try {
     const last = await DB.get('meta', 'last');
     const p = last && projects.find(x => x.id === last.id);
