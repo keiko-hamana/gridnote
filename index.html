@@ -66,7 +66,7 @@ h2{font-size:20px;margin:0 0 12px}
         <h1>GridNote</h1>
         <p>マス目のあるPDF（クロスステッチ・編み物・ビーズの図案など）に、マスごとに「予定」と「完了」の印を付けて進み具合を管理できます。手書きのメモやノートも書けます。印や手書きはPDFとは別の層に記録するので、何千マス塗っても図案はくっきり読めます。</p>
         <div class="row">
-          <label class="big">＋ PDFを追加<input type="file" id="addPdf" accept="application/pdf,.pdf"></label>
+          <label class="big">＋ PDFを追加<input type="file" id="addPdf"></label>
           <button class="big alt" id="newNote">＋ 新しいノート</button>
         </div>
       </div>
@@ -445,11 +445,27 @@ function loadPdfLib(){
   });
 }
 
+// PDFを読み込む。クラウドのファイルや、種類の情報が付いていないファイルでも読めるように、中身を見て判断する
+async function readPdfFile(f){
+  if (!f.size) throw {gn:'クラウドにあるファイルが、まだ端末にダウンロードされていないようです（0バイト）。Googleドライブアプリでファイルを開いて「アプリで開く」→「"ファイル"に保存」で端末に保存してから、もう一度選んでください。'};
+  let buf;
+  try { buf = await f.arrayBuffer(); }
+  catch (e) { throw {gn:'ファイルを読み込めませんでした。クラウドにあるファイルは、いったん端末（「このiPad内」など）に保存してから選んでください。'}; }
+  const head = new TextDecoder('latin1').decode(new Uint8Array(buf, 0, Math.min(1024, buf.byteLength)));
+  if (!head.includes('%PDF')) throw {gn:`PDFではないファイルのようです（${f.name || '名前なし'}）。Googleドライブの「Googleドキュメント」などは、PDFとしてダウンロードしてから選んでください。`};
+  return buf;
+}
+function pdfErrorText(err){
+  if (err?.gn) return err.gn;
+  if (err?.name === 'PasswordException') return 'パスワード付きのPDFは開けません。パスワードを外したPDFを使ってください。';
+  if (err?.name === 'InvalidPDFException') return 'PDFが壊れているか、途中までしか読み込めていません。ダウンロードし直してから選んでください。';
+  return `PDFを開けませんでした（${String(err?.message || err).slice(0, 60)}）`;
+}
 $('addPdf').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
-    toast('PDFを読み込んでいます…');
-    const buf = await f.arrayBuffer();
+    toast('PDFを読み込んでいます…', 20000);
+    const buf = await readPdfFile(f);
     const lib = await loadPdfjs();
     const task = lib.getDocument(pdfOpts(buf.slice(0))); const doc = await task.promise; const n = doc.numPages; task.destroy();
     const id = uid('p');
@@ -459,7 +475,7 @@ $('addPdf').addEventListener('change', async e => {
     await DB.put('projects', p);
     await loadProjects();
     openProject(p, 0);
-  } catch (err) { console.error(err); toast('PDFを開けませんでした'); }
+  } catch (err) { console.error(err); toast(pdfErrorText(err), 7000); }
 });
 $('newNote').addEventListener('click', async () => {
   const r = await dialog({title:'新しいノート', fields:[{name:'name', label:'ノートの名前', type:'text', value:'ノート', full:true}], ok:'次へ'});
@@ -685,8 +701,9 @@ async function getPdfBlob(p){
   if (blob) return blob;
   const r = await dialog({title:'PDFを選んでください', msg:`「${p.name}」のPDFがこの端末にありません。同じPDFファイルを選ぶと、印や手書きをそのまま使えます。`, ok:'ファイルを選ぶ'});
   if (!r) return null;
-  const f = await pickFile('application/pdf,.pdf'); if (!f) return null;
-  blob = new Blob([await f.arrayBuffer()], {type:'application/pdf'}); await DB.put('files', blob, p.id); return blob;
+  const f = await pickFile(''); if (!f) return null;
+  try { blob = new Blob([await readPdfFile(f)], {type:'application/pdf'}); } catch (err) { toast(pdfErrorText(err), 7000); return null; }
+  await DB.put('files', blob, p.id); return blob;
 }
 
 async function openProject(p, pageIdx){
