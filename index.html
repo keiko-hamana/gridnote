@@ -361,7 +361,7 @@ function crumbTake(){ try { const c = JSON.parse(localStorage.getItem(CRUMB) || 
 async function cleanupFiles(){
   try {
     const keys = await DB.keys('files'), used = new Set();
-    for (const p of await DB.all('projects')) { used.add(p.id); for (const sr of projSrcs(p)) used.add(sr.key); }
+    for (const p of await DB.all('projects')) for (const sr of projSrcs(p)) used.add(sr.key); // 使われているPDFだけを残す（最初に読み込んだPDFも、ページを全部消せば片付ける）
     const meta = new Map();
     for (const k of keys) { const base = String(k).replace(/#\d+$/, ''); if (!meta.has(base)) meta.set(base, []); meta.get(base).push(k); }
     let freed = 0;
@@ -2564,7 +2564,7 @@ $('pageList').addEventListener('click', async e => {
     const gone = L[i]; delete S.proj.pages[gone.id]; L.splice(i, 1);
     if (gone.k === 'pdf' && S.proj.srcs && !L.some(E => E.k === 'pdf' && srcOf(E) === srcOf(gone))) { // どのページも使わなくなったPDFは端末から消す
       const key = srcOf(gone); S.proj.srcs = S.proj.srcs.filter(x => x.key !== key);
-      if (key !== S.proj.id) await DB.delFile(key);
+      await DB.delFile(key); liteCache.delete(key);
       S.proj.hasPdf = S.proj.srcs.length > 0;
     }
   }
