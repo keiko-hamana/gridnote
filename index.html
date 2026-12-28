@@ -628,11 +628,53 @@ class PdfLite { // PDFの構造を、必要な部分だけ読む
   constructor(blob){ this.blob = blob; this.xref = new Map(); this.objs = new Map(); }
   async bytes(a, n){ return new Uint8Array(await this.blob.slice(a, a + n).arrayBuffer()); }
   async init(){
-    const sz = this.blob.size, tl = Math.min(sz, 4096), ts = latin1(await this.bytes(sz - tl, tl));
-    const i = ts.lastIndexOf('startxref'); if (i < 0) throw new Error('startxref');
-    let off = parseInt(ts.slice(i + 9).trim(), 10); const seen = new Set();
-    while (Number.isFinite(off) && !seen.has(off)) { seen.add(off); off = await this.readXref(off); }
+    try {
+      // 最後にある「startxref」（目次の場所）を探す。末尾に余分なデータがあるPDFもあるので、見つかるまで後ろからさかのぼる
+      const sz = this.blob.size; let off = NaN;
+      for (let tl = 4096; ; tl *= 8) {
+        const n = Math.min(sz, tl), ts = latin1(await this.bytes(sz - n, n)), i = ts.lastIndexOf('startxref');
+        if (i >= 0) { off = parseInt(ts.slice(i + 9, i + 40).trim(), 10); break; }
+        if (n >= sz || n >= (8 << 20)) throw new Error('startxref');
+      }
+      const seen = new Set();
+      while (Number.isFinite(off) && !seen.has(off)) { seen.add(off); off = await this.readXref(off); }
+      if (!this.trailer?.Root) throw new Error('trailer');
+      await this.dictOf(this.trailer.Root);
+    } catch (e) {
+      if (e.message === 'nodecomp') throw e;
+      console.warn('rebuild xref:', e?.message); this.rebuilt = true; await this.rebuild(); // 目次が読めないときは、ファイル全体を調べて作り直す
+    }
     if (!this.trailer?.Root || this.trailer.Encrypt) throw new Error('trailer');
+  }
+  // 「12 0 obj」を全部探して目次を作り直す（ファイルの最後が欠けている・壊れているPDF向け。pdf.js と同じ考え方）
+  async rebuild(){
+    this.xref = new Map(); this.objs = new Map(); this.trailer = null;
+    const sz = this.blob.size, CH = 1 << 20, stms = []; let cat = null, tr = null;
+    const re = /(^|[^0-9])(\d{1,7})\s+(\d{1,5})\s+obj\b/g;
+    for (let off = 0; off < sz; off += CH) {
+      const t = latin1(await this.bytes(off, CH + 256)); re.lastIndex = 0; let m;
+      while ((m = re.exec(t))) {
+        const at = m.index + m[1].length; if (at >= CH) break;
+        const num = Number(m[2]); this.xref.set(num, {t:1, off:off + at});
+        const head = t.slice(at, at + 300);
+        if (/\/Type\s*\/Catalog/.test(head)) cat = num;
+        if (/\/Type\s*\/ObjStm/.test(head)) stms.push(num);
+      }
+      let k = -1; while ((k = t.indexOf('trailer', k + 1)) >= 0 && k < CH) tr = off + k;
+    }
+    if (tr != null) { try { const d = new PdfLex(await this.bytes(tr + 7, 1 << 16)).val(); if (d?.Root) this.trailer = d; } catch (e) {} }
+    for (const sn of stms) { // 圧縮された中の値（オブジェクトストリーム）
+      try {
+        const so = await this.get(sn), data = await this.streamData(so), L = new PdfLex(data);
+        for (let k = 0; k < so.dict.N; k++) { const num = L.val(); L.val(); if (!this.xref.has(num) || this.xref.get(num).t !== 1) this.xref.set(num, {t:2, stm:sn, i:k}); }
+        if (cat == null) for (let k = 0; k < so.dict.N; k++) { /* カタログが中にある場合は後で探す */ }
+      } catch (e) {}
+    }
+    this.objs = new Map();
+    if (!this.trailer) {
+      if (cat == null) for (const [num, x] of this.xref) if (x.t === 2) { try { const o = await this.get(num); if (o?.val?.Type === 'Catalog') { cat = num; break; } } catch (e) {} }
+      if (cat != null) this.trailer = {Root:{ref:cat, gen:0}};
+    }
   }
   async readXref(off){
     const head = latin1(await this.bytes(off, 8));
@@ -781,12 +823,18 @@ async function fastInfo(key, n){
     if (!liteCache.has(key)) liteCache.set(key, (async () => { const b = await DB.getFile(key); if (!b) throw new Error('nofile'); const L = new PdfLite(b); await L.init(); return L; })());
     const L = await liteCache.get(key);
     L.why = '';
-    const r = await L.bigImages(n);
+    let r;
+    try { r = await L.bigImages(n); }
+    catch (e) { if (L.rebuilt) throw e; console.warn('retry with rebuild:', e?.message); L.rebuilt = true; await L.rebuild(); r = await L.bigImages(n); } // 目次の位置がずれているPDF
     if (!r) { fastWhy = L.why || '不明'; return null; }
     if (!r.imgs.length) { fastWhy = '大きな画像が見つからない'; return null; }
     return {blob:L.blob, imgs:r.imgs};
   } catch (e) { fastWhy = 'PDFの読み取り（' + String(e?.message || e).slice(0, 30) + '）'; console.warn('fast path off:', fastWhy); liteCache.delete(key); return null; }
 }
+// 重い方式（pdf.js で画像を展開）で止まったPDF。次からは重い方式を使わない（止まり続けないように）
+const NOFULL = 'gridnote-nofull';
+function noFullHas(key){ try { return (JSON.parse(localStorage.getItem(NOFULL) || '[]')).includes(key); } catch (e) { return false; } }
+function noFullAdd(key){ try { const a = JSON.parse(localStorage.getItem(NOFULL) || '[]'); if (!a.includes(key)) { a.push(key); localStorage.setItem(NOFULL, JSON.stringify(a.slice(-50))); } } catch (e) {} }
 let fastWhy = ''; // 端末で描く方式を使えなかった理由（止まったときの表示用）
 // 取り出したJPEGを端末で開く（画像のデータはブラウザが管理するので、pdf.js で展開するよりずっと軽い）
 async function decodeFast(info){
@@ -1183,13 +1231,17 @@ function trimDocs(){
 // 図案のページを、描くための準備をする：{page, fast}（fast があれば画像は端末で描く）
 async function pdfPageFor(E, withImg = true, track = false){
   const key = srcOf(E), sr = projSrcs(S.proj).find(x => x.key === key);
-  if (track) crumb('parse', {file:sr?.name || S.proj.name, page:E.n + 1, size:0});
+  if (track) crumb('parse', {file:sr?.name || S.proj.name, page:E.n + 1, size:0, key});
   await docFor(key); // PDFがなければ、ここで選び直してもらう
   const info = await fastInfo(key, E.n);
   if (info) {
     if (track) crumb('decode');
     const fast = withImg ? await decodeFast(info) : [];
     if (fast) { if (track) crumb('render'); return {page:await (await docFor(key, true)).getPage(E.n + 1), fast, info}; }
+  }
+  if (noFullHas(key)) { // 前に重い方式で止まったPDF：画像なし（文字や線だけ）で表示する
+    if (track) setTimeout(() => toast(`この端末では、このページの図案の画像を表示できません（${fastWhy}）。文字や線だけを表示しています`, 7000), 300);
+    return {page:await (await docFor(key, true)).getPage(E.n + 1), fast:null, noImg:true};
   }
   if (track) crumb('full', {why:fastWhy});
   return {page:await (await docFor(key, false)).getPage(E.n + 1), fast:null};
@@ -2893,6 +2945,7 @@ async function start(){
   await loadTemplates();
   try { lastPages = (await DB.get('meta', 'lastPages')) || {}; } catch (e) {}
   const stopped = crumbTake();
+  if (stopped?.step === 'full' && stopped.key) noFullAdd(stopped.key);
   await cleanupFiles();
   await loadProjects();
   try { if (navigator.storage?.persisted && !(await navigator.storage.persisted()) && projects.length) await navigator.storage.persist(); } catch (e) {}
