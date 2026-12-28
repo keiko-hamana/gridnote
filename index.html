@@ -367,6 +367,7 @@ async function cleanupFiles(){
     let freed = 0;
     for (const [base, list] of meta) {
       if (/^(tpl|img):/.test(base) || used.has(base)) continue;
+      if (base.startsWith('thumb:') && used.has(base.slice(6).split('|')[0])) continue;
       for (const k of list) await DB.del('files', k);
       freed++;
     }
@@ -1244,6 +1245,7 @@ async function openPage(i){
     await paintPage(bc.getContext('2d'), S.page, bvp, S.fast).promise;
     S.base = bc;
     crumbClear();
+    if (E.k === 'pdf') saveThumb(E, bc, S.pw, S.ph);
   } else {
     S.page = null; S.base = null; S.pw = E.w; S.ph = E.h;
     S.tplImg = B.t === 'img' ? await getTplImg(B.img) : null;
@@ -2593,12 +2595,35 @@ async function renderPageList(){
   thumbIO = new IntersectionObserver(ents => { for (const en of ents) if (en.isIntersecting) { thumbIO.unobserve(en.target); queue.push(en.target); } pump(); }, {root:box, rootMargin:'400px 0px'});
   for (const el of box.querySelectorAll('canvas')) thumbIO.observe(el);
 }
+const thumbKey = E => 'thumb:' + srcOf(E) + '|' + E.n;
+// 図案のページを開いたとき、表示用の画像から一覧用の小さな画像を作って保存する
+function saveThumb(E, bc, pw, ph){
+  try {
+    const c = document.createElement('canvas'); c.width = 330; c.height = Math.round(330 * bc.height / bc.width);
+    c.getContext('2d').drawImage(bc, 0, 0, c.width, c.height);
+    c.toBlob(b => { if (b) DB.put('files', {blob:b, w:pw, h:ph}, thumbKey(E)).catch(() => {}); }, 'image/jpeg', 0.8);
+  } catch (e) {}
+}
 async function paintThumb(cv, E){
   try {
     let w = E.w, h = E.h, bg = null;
     const {B, fixed} = bgOf(E);
-    let tdoc = null, tf = null, tp = null;
-    if (E.k === 'pdf') { const r = E === S.entry ? {page:S.page, fast:S.fast} : await pdfPageFor(E); tp = r.page; tf = r.fast; }
+    let tdoc = null, tf = null, tp = null, noMarks = false;
+    if (E.k === 'pdf') {
+      // 図案のページは、開いたときに保存した小さな画像を使う（一覧で大きな画像を展開すると、古いiPadではメモリが足りなくなるため）
+      const x0 = cv.getContext('2d'); let img = null, sz = null;
+      if (E === S.entry && S.base) { img = S.base; sz = [S.pw, S.ph]; }
+      else { const t = await DB.get('files', thumbKey(E)); if (t?.blob) { try { img = await createImageBitmap(t.blob); sz = [t.w, t.h]; } catch (e) {} } }
+      const c = S.proj?.pages[E.id]?.cal;
+      if (img) { [w, h] = sz; cv.height = Math.round(cv.width * h / w); x0.drawImage(img, 0, 0, cv.width, cv.height); if (img.close) img.close(); }
+      else { // まだ開いていないページ
+        if (c?.pw) { w = c.pw; h = c.ph; } else { w = 595; h = 842; noMarks = true; }
+        cv.height = Math.round(cv.width * h / w);
+        x0.fillStyle = '#eef1ef'; x0.fillRect(0, 0, cv.width, cv.height); x0.fillStyle = '#7a8a86'; x0.font = '15px system-ui'; x0.textAlign = 'center';
+        x0.fillText('まだ開いていない', cv.width / 2, cv.height / 2 - 10); x0.fillText('ページ', cv.width / 2, cv.height / 2 + 12);
+      }
+      bg = true;
+    }
     else if (B.t === 'pdf') tdoc = await getTplDoc(B.tpl);
     if (tp || tdoc) {
       const pgx = tp || await tdoc.getPage(Math.min(B.n || 0, tdoc.numPages - 1) + 1); const vp1 = pgx.getViewport({scale:1}); w = vp1.width; h = vp1.height; cv.height = Math.round(cv.width * h / w); const vp = pgx.getViewport({scale:cv.width / w}); bg = pgx;
@@ -2610,7 +2635,7 @@ async function paintThumb(cv, E){
     const P = S.proj?.pages[E.id] || {};
     for (const st of P.ink || []) if (st.t === 'img') await loadImg(st.id);
     drawImages(x, P.ink || [], s, 0, 0, cv.width, cv.height);
-    if (P.cal && P.marks) {
+    if (P.cal && P.marks && !noMarks) {
       const T = gridT(P.cal), sc = (px, py) => [px * s, py * s];
       x.globalAlpha = settings.alpha; x.globalCompositeOperation = 'multiply';
       for (const st of [1, 2]) {
