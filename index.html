@@ -546,10 +546,55 @@ async function openPdf(blob, opt = {}){
    JPEG以外の大きな画像があるページや、読めないPDFは、今までどおり pdf.js だけで描く */
 const BIG_IMG = 2048 * 2048; // これより大きい画像は端末で描く（pdf.js では描かない）
 const latin1 = u => { let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return s; };
+// 圧縮を解く。ブラウザの機能（DecompressionStream）がない古いSafari（iPadOS 16.3以前）や、それで解けないデータは、下の jsInflate で解く
 async function inflate(blobOrBytes){
-  if (typeof DecompressionStream === 'undefined') throw new Error('nodecomp');
   const b = blobOrBytes instanceof Blob ? blobOrBytes : new Blob([blobOrBytes]);
-  return new Uint8Array(await new Response(b.stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+  if (typeof DecompressionStream !== 'undefined') {
+    try { return new Uint8Array(await new Response(b.stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()); } catch (e) {}
+  }
+  return jsInflate(new Uint8Array(await b.arrayBuffer()));
+}
+const LB = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258], LE = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DB_ = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577], DE = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+function jsInflate(d){ // deflate（zlib）の展開
+  let p = (d[0] & 15) === 8 && ((d[0] << 8) | d[1]) % 31 === 0 ? 2 : 0, bb = 0, bc = 0, out = new Uint8Array(Math.max(4096, d.length * 4)), op = 0;
+  const bits = n => { while (bc < n) { if (p >= d.length) throw new Error('eof'); bb |= d[p++] << bc; bc += 8; } const v = bb & ((1 << n) - 1); bb >>>= n; bc -= n; return v; };
+  const room = n => { if (op + n <= out.length) return; let m = out.length * 2; while (m < op + n) m *= 2; const o = new Uint8Array(m); o.set(out.subarray(0, op)); out = o; };
+  const huff = lens => { const count = new Uint16Array(16), offs = new Uint16Array(16), sym = new Uint16Array(lens.length);
+    for (const l of lens) count[l]++; count[0] = 0; for (let i = 1; i < 16; i++) offs[i] = offs[i - 1] + count[i - 1];
+    for (let i = 0; i < lens.length; i++) if (lens[i]) sym[offs[lens[i]]++] = i; return {count, sym}; };
+  const dec = h => { let code = 0, first = 0, index = 0; for (let len = 1; len < 16; len++) { code |= bits(1); const c = h.count[len]; if (code - c < first) return h.sym[index + code - first]; index += c; first = (first + c) << 1; code <<= 1; } throw new Error('code'); };
+  const fl = new Uint8Array(288); fl.fill(8, 0, 144); fl.fill(9, 144, 256); fl.fill(7, 256, 280); fl.fill(8, 280, 288);
+  const FL = huff(fl), FD = huff(new Uint8Array(30).fill(5)), ORD = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  try {
+    for (let last = 0; !last;) {
+      last = bits(1); const type = bits(2);
+      if (type === 0) {
+        bits(bc & 7); p -= bc >> 3; bb = bc = 0;
+        const len = d[p] | (d[p + 1] << 8); p += 4; room(len); out.set(d.subarray(p, p + len), op); op += len; p += len;
+        continue;
+      }
+      let L = FL, D = FD;
+      if (type === 2) {
+        const hl = bits(5) + 257, hd = bits(5) + 1, hc = bits(4) + 4, cl = new Uint8Array(19);
+        for (let i = 0; i < hc; i++) cl[ORD[i]] = bits(3);
+        const CH = huff(cl), lens = new Uint8Array(hl + hd);
+        for (let i = 0; i < hl + hd;) {
+          const sy = dec(CH);
+          if (sy < 16) lens[i++] = sy;
+          else { let rep = 0, v = 0; if (sy === 16) { v = lens[i - 1]; rep = 3 + bits(2); } else if (sy === 17) rep = 3 + bits(3); else rep = 11 + bits(7); while (rep--) lens[i++] = v; }
+        }
+        L = huff(lens.subarray(0, hl)); D = huff(lens.subarray(hl));
+      } else if (type !== 1) throw new Error('type');
+      for (;;) {
+        const sy = dec(L);
+        if (sy < 256) { room(1); out[op++] = sy; }
+        else if (sy === 256) break;
+        else { const k = sy - 257, len = LB[k] + bits(LE[k]), ds = dec(D), dist = DB_[ds] + bits(DE[ds]); room(len); for (let i = 0; i < len; i++, op++) out[op] = out[op - dist]; }
+      }
+    }
+  } catch (e) { if (e.message !== 'eof' || !op) throw e; } // 末尾が欠けていても、展開できた分は使う
+  return out.subarray(0, op);
 }
 class PdfLex { // PDFの値を読む（辞書・配列・名前・数・参照など）
   constructor(u, p = 0){ this.u = u; this.p = p; }
@@ -701,7 +746,7 @@ class PdfLite { // PDFの構造を、必要な部分だけ読む
         else if (op === 'cm' && ops.length >= 6) ctm = mulM(ops.slice(-6), ctm);
         else if (op === 'BI') { // 埋め込み画像：大きいものは対象外
           const d = {}; for (;;) { const k = L.val(); if (k?.op === 'ID') break; d[k] = L.val(); }
-          if ((d.W || d.Width || 0) * (d.H || d.Height || 0) > BIG_IMG) return false;
+          if ((d.W || d.Width || 0) * (d.H || d.Height || 0) > BIG_IMG) { this.why = '埋め込みの大きな画像'; return false; }
           L.p++; while (L.p < u.length && !(u[L.p] === 69 && u[L.p + 1] === 73 && PdfLex.D[u[L.p - 1]] && PdfLex.D[u[L.p + 2] ?? 32])) L.p++; L.p += 2;
         } else if (op === 'Do' && typeof ops[ops.length - 1] === 'string' && xo) {
           const o = await this.res(xo[ops[ops.length - 1]]); const d = o?.dict;
@@ -711,7 +756,9 @@ class PdfLite { // PDFの構造を、必要な部分だけ読む
               let f = await this.res(d.Filter); f = Array.isArray(f) ? f : [f];
               let cs = await this.res(d.ColorSpace); if (Array.isArray(cs) && cs[0] === 'ICCBased') { const icc = await this.res(cs[1]); cs = ['ICC', await this.res(icc.dict.N)]; }
               const okCs = cs === 'DeviceRGB' || cs === 'DeviceGray' || (Array.isArray(cs) && ((cs[0] === 'ICC' && (cs[1] === 1 || cs[1] === 3)) || cs[0] === 'CalRGB' || cs[0] === 'CalGray'));
-              if (f.length !== 1 || (f[0] !== 'DCTDecode' && f[0] !== 'DCT') || !okCs || d.SMask || d.Mask || d.Decode || d.ImageMask) return false;
+              if (f.length !== 1 || (f[0] !== 'DCTDecode' && f[0] !== 'DCT')) { this.why = `JPEG以外の画像（${f.join('+')}）`; return false; }
+              if (!okCs) { this.why = `色の形式（${JSON.stringify(cs).slice(0, 40)}）`; return false; }
+              if (d.SMask || d.Mask || d.Decode || d.ImageMask) { this.why = '透明やマスクのある画像'; return false; }
               imgs.push({start:o.start, len:await this.streamLen(o), ctm:ctm.slice()});
             }
           } else if (d?.Subtype === 'Form' && depth < 3) {
@@ -732,23 +779,31 @@ async function fastInfo(key, n){
   try {
     if (!liteCache.has(key)) liteCache.set(key, (async () => { const b = await DB.getFile(key); if (!b) throw new Error('nofile'); const L = new PdfLite(b); await L.init(); return L; })());
     const L = await liteCache.get(key);
+    L.why = '';
     const r = await L.bigImages(n);
-    if (!r || !r.imgs.length) return null;
+    if (!r) { fastWhy = L.why || '不明'; return null; }
+    if (!r.imgs.length) { fastWhy = '大きな画像が見つからない'; return null; }
     return {blob:L.blob, imgs:r.imgs};
-  } catch (e) { console.warn('fast path off:', e?.message || e); liteCache.delete(key); return null; }
+  } catch (e) { fastWhy = 'PDFの読み取り（' + String(e?.message || e).slice(0, 30) + '）'; console.warn('fast path off:', fastWhy); liteCache.delete(key); return null; }
 }
+let fastWhy = ''; // 端末で描く方式を使えなかった理由（止まったときの表示用）
 // 取り出したJPEGを端末で開く（画像のデータはブラウザが管理するので、pdf.js で展開するよりずっと軽い）
 async function decodeFast(info){
   const out = [];
   for (const im of info.imgs) {
     const url = URL.createObjectURL(new Blob([info.blob.slice(im.start, im.start + im.len)], {type:'image/jpeg'}));
     const img = new Image(); img.src = url;
-    try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); for (const o of out) releaseFast1(o); return null; }
-    out.push({img, url, ctm:im.ctm});
+    try { await img.decode(); out.push({img, url, ctm:im.ctm}); continue; } catch (e) { img.src = ''; }
+    // 大きすぎて展開できないときは、縮小して展開し直す
+    let bmp = null; const blob = info.blob.slice(im.start, im.start + im.len);
+    for (const w of [3000, 2048]) { try { bmp = await createImageBitmap(new Blob([blob], {type:'image/jpeg'}), {resizeWidth:w, resizeQuality:'high'}); break; } catch (e) {} }
+    URL.revokeObjectURL(url);
+    if (!bmp) { fastWhy = '画像の展開'; for (const o of out) releaseFast1(o); return null; }
+    out.push({img:bmp, url:null, ctm:im.ctm});
   }
   return out;
 }
-function releaseFast1(o){ o.img.src = ''; URL.revokeObjectURL(o.url); }
+function releaseFast1(o){ if (o.img.close) o.img.close(); else o.img.src = ''; if (o.url) URL.revokeObjectURL(o.url); }
 function releaseFast(list){ if (list) for (const o of list) releaseFast1(o); }
 // ページを描く。fast（端末で描く画像）があれば先に描き、その上に文字や線を pdf.js で描く
 function paintPage(ctx, page, vp, fast, bg = true){
@@ -1110,8 +1165,19 @@ function docFor(key, lite = true){
     const pr = (async () => { const blob = await getPdfBlob(S.proj, key); if (!blob) throw {gn:'PDFが選ばれませんでした'}; return openPdf(blob, lite ? {maxImageSize:BIG_IMG} : {}); })();
     pr.catch(() => S.docs.delete(k));
     S.docs.set(k, pr);
-  }
+  } else { const pr = S.docs.get(k); S.docs.delete(k); S.docs.set(k, pr); } // 最近使った順に並べ直す
+  trimDocs();
   return S.docs.get(k).then(x => x.doc);
+}
+// 開いておくPDFは最大3つまで。古いものから片付ける（今のページのPDFは残す）。ページごとに分かれた小さなPDFがたくさんあっても、メモリが積み重ならないように
+function trimDocs(){
+  const keep = S.entry?.k === 'pdf' ? srcOf(S.entry) : null;
+  for (const [k, pr] of S.docs) {
+    if (S.docs.size <= 3) break;
+    if (keep && k.startsWith(keep + '|')) continue;
+    S.docs.delete(k); liteCache.delete(k.split('|')[0]);
+    pr.then(x => setTimeout(() => x.task.destroy(), 3000), () => {}); // 使い終わるのを少し待ってから閉じる
+  }
 }
 // 図案のページを、描くための準備をする：{page, fast}（fast があれば画像は端末で描く）
 async function pdfPageFor(E, withImg = true, track = false){
@@ -1124,7 +1190,7 @@ async function pdfPageFor(E, withImg = true, track = false){
     const fast = withImg ? await decodeFast(info) : [];
     if (fast) { if (track) crumb('render'); return {page:await (await docFor(key, true)).getPage(E.n + 1), fast, info}; }
   }
-  if (track) crumb('full');
+  if (track) crumb('full', {why:fastWhy});
   return {page:await (await docFor(key, false)).getPage(E.n + 1), fast:null};
 }
 function closeDocs(){ for (const pr of S.docs.values()) pr.then(x => x.task.destroy(), () => {}); S.docs.clear(); textCache.clear(); liteCache.clear(); releaseFast(S.fast); S.fast = null; }
@@ -2808,7 +2874,9 @@ async function start(){
   renderPersist();
   if (stopped) { // 前回、読み込みの途中で止まった：同じページを自動で開くとまた止まるので、一覧のままにして知らせる
     const what = `「${stopped.file || 'PDF'}」${stopped.size ? `（${(stopped.size / 1048576).toFixed(0)}MB）` : ''}${stopped.page ? `の${stopped.page}ページ` : ''}`;
-    dialog({title:'前回、読み込みの途中で止まりました', msg:`${what}の「${CRUMB_STEP[stopped.step] || stopped.step}」の途中で、アプリが止まったようです。端末のメモリが足りなかった可能性があります。\n\n他のアプリやSafariのタブを閉じてから、もう一度試してください。続けて止まる場合は、この画面の内容（止まった段階：${stopped.step}）を作者に伝えてください。`, ok:'OK', cancel:''});
+    const sv = (navigator.userAgent.match(/Version\/([\d.]+)/) || [])[1], ds = typeof DecompressionStream !== 'undefined' ? 'あり' : 'なし';
+    const detail = `止まった段階：${stopped.step}${stopped.why ? `／理由：${stopped.why}` : ''}／Safari ${sv || '?'}／DS ${ds}`;
+    dialog({title:'前回、読み込みの途中で止まりました', msg:`${what}の「${CRUMB_STEP[stopped.step] || stopped.step}」の途中で、アプリが止まったようです。端末のメモリが足りなかった可能性があります。\n\n他のアプリやSafariのタブを閉じてから、もう一度試してください。続けて止まる場合は、この画面の内容（${detail}）を作者に伝えてください。`, ok:'OK', cancel:''});
     return;
   }
   try {
