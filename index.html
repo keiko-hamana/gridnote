@@ -964,7 +964,9 @@ async function buildBackup(list, withFiles, full){
   }
   const json = new Blob([JSON.stringify(out)], {type:'application/json'});
   if (!withFiles) return {blob:json, ext:'json'};
-  return {blob:await makeZip([{name:'gridnote.json', blob:json}, ...items]), ext:'zip'};
+  // 中身は zip だが、拡張子は .gridnote にする（iPad・iPhoneは .zip をファイル選択の画面で展開してしまい、選べないことがあるため）
+  const z = await makeZip([{name:'gridnote.json', blob:json}, ...items]);
+  return {blob:new Blob([z], {type:'application/octet-stream'}), ext:'gridnote'};
 }
 async function exportAll(withFiles){
   toast('バックアップを作っています…', 30000);
@@ -1006,12 +1008,19 @@ $('persistBtn').addEventListener('click', async () => {
 /* 読み込み：同じ図案・ノートがこの端末にあるときは、どちらを残すか選ぶ */
 $('importFile').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  toast('バックアップを確認しています…', 30000);
   try {
-    // zip（PDFなどを含むバックアップ）と、以前のJSON形式のバックアップの両方を読める
+    if (!f.size) { toast('ファイルの中身が空です。クラウドにあるファイルは、いったん端末（「このiPad内」など）に保存してから選んでください', 8000); return; }
+    // .gridnote / .zip（PDFなどを含むバックアップ）と、JSON形式のバックアップの両方を読める
     const isZip = new TextDecoder().decode(await f.slice(0, 2).arrayBuffer()) === 'PK';
     const zip = isZip ? await readZip(f) : null;
-    const data = JSON.parse(await (isZip ? zip.get('gridnote.json') : f).text());
+    if (isZip && !zip.get('gridnote.json')) throw {gn:'GridNoteのバックアップではないようです。「gridnote-backup-日付.gridnote」というファイルを選んでください'};
+    let data;
+    try { data = JSON.parse(await (isZip ? zip.get('gridnote.json') : f).text()); } catch (e2) { throw {gn:'GridNoteのバックアップではないようです。「gridnote-backup-日付.gridnote」（またはjson）というファイルを選んでください'}; }
     if (!['gridnote', 'stitch-marker'].includes(data.app) || !Array.isArray(data.projects)) throw new Error('format');
+    // zip を展開したフォルダの中の gridnote.json だけが選ばれた（PDFが入っていない）
+    if (!isZip && Object.values(data.files || {}).some(v => v && v.z)) throw {gn:'展開したフォルダの中のファイルが選ばれたようです。PDFも一緒に読み込むには、展開前のバックアップファイルを選んでください。\n以前の「.zip」のバックアップは、ファイルAppで名前の最後の「.zip」を「.gridnote」に変えると選べるようになります。'};
+    $('toast').classList.add('hide');
     const fileOf = (ref, type) => !ref ? null : typeof ref === 'string' ? unb64(ref, type) : ref.z ? (zip?.get(ref.z) ? new Blob([zip.get(ref.z)], {type:ref.t || type}) : null) : ref.d ? unb64(ref.d, ref.t || type) : null;
     const incoming = data.projects.filter(p => typeof p.id === 'string').map(migrate);
     const local = new Map(projects.map(p => [p.id, p]));
@@ -1066,7 +1075,7 @@ $('importFile').addEventListener('change', async e => {
     await loadProjects();
     const parts = [added && `追加${added}件`, replaced && `置き換え${replaced}件`, kept && `この端末のまま${kept}件`].filter(Boolean).join('・');
     toast(`読み込みました（${parts || '変更なし'}）` + (missing ? `。PDFがないものが${missing}件あります。開くときにPDFを選び直します` : ''), 4500);
-  } catch (err) { console.error(err); toast('このファイルは読み込めません'); }
+  } catch (err) { console.error(err); if (err?.gn) dialog({title:'読み込めませんでした', msg:err.gn, ok:'OK', cancel:''}); else toast('このファイルは読み込めません（' + String(err?.message || err).slice(0, 40) + '）', 6000); }
 });
 
 /* ---------- 編集画面の状態 ---------- */
