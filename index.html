@@ -331,7 +331,9 @@ const DB = {
   async putFile(k, blob){
     await this.delFile(k);
     const CH = 8 << 20;
-    if (!idbOk || blob.size <= CH * 2) return this.put('files', blob, k);
+    // 必ず中身をコピーしてから保存する。iPad・iPhoneのSafariは、ファイルから切り出した一部分（Blob.slice）をそのまま保存すると、
+    // 切り出した位置を無視してファイルの先頭から保存してしまうことがあるため（バックアップの読み込みでPDFがすり替わる原因だった）
+    if (!idbOk || blob.size <= CH * 2) return this.put('files', new Blob([await blob.arrayBuffer()], {type:blob.type}), k);
     const n = Math.ceil(blob.size / CH);
     for (let i = 0; i < n; i++) await this.put('files', new Blob([await blob.slice(i * CH, (i + 1) * CH).arrayBuffer()]), k + '#' + i);
     await this.put('files', {chunks:n, size:blob.size, type:blob.type || 'application/pdf'}, k); // 全部保存できてから目印を置く
@@ -474,7 +476,7 @@ $('cards').addEventListener('click', async e => {
   if (b.dataset.act === 'export') { // 1冊だけを書き出す（別の端末に渡す用。PDF・テンプレート・画像も含める）
     toast('書き出しています…', 20000);
     const bk = await buildBackup([migrate(p)], true, false);
-    if (await saveFile(`gridnote-${safeName(p.name)}-${ymd()}.${bk.ext}`, bk.blob)) toast(`「${p.name}」を書き出しました`);
+    if (await saveFile(`gridnote-${safeName(p.name)}-${ymd()}.${bk.ext}`, bk.blob)) { toast(`「${p.name}」を書き出しました`); brokenNotice(bk.broken); }
     return;
   }
   if (b.dataset.act === 'del') {
@@ -1018,6 +1020,7 @@ async function makeZip(items){ // items: [{name, blob}]
   const parts = [], cen = [], enc = new TextEncoder(); let off = 0;
   const d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)), dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate());
   for (const it of items) {
+    if (it.blob.size <= (16 << 20)) it.blob = new Blob([await it.blob.arrayBuffer()]); // 記録する大きさと中身が必ず一致するように、小さなファイルはコピーする
     const nm = enc.encode(it.name), size = it.blob.size, crc = await crc32Blob(it.blob);
     const h = new DataView(new ArrayBuffer(30));
     h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
@@ -1058,10 +1061,10 @@ async function buildBackup(list, withFiles, full){
   const tpls = full ? templates : templates.filter(t => used.has(t.id));
   const out = {app:'gridnote', version:4, kind:full ? 'full' : 'single', exported:Date.now(), templates:tpls, projects:list, files:{}, tplFiles:{}, imgFiles:{}};
   if (full) out.settings = settings;
-  const items = [];
+  const items = [], broken = [];
   if (withFiles) {
     const add = (name, blob) => { items.push({name, blob}); return name; };
-    for (const p of list) for (const sr of projSrcs(p)) { const f = await DB.getFile(sr.key); if (f) out.files[sr.key] = {z:add(`pdf/${sr.key}.pdf`, f)}; }
+    for (const p of list) for (const sr of projSrcs(p)) { const f = await DB.getFile(sr.key); if (f && await isPdfBlob(f)) out.files[sr.key] = {z:add(`pdf/${sr.key}.pdf`, f)}; else if (f) broken.push(`${p.name}／${sr.name}`); }
     for (const t of tpls) if (t.kind !== 'page') { const f = await DB.getFile('tpl:' + t.id); if (f) out.tplFiles[t.id] = {t:f.type, z:add(`template/${t.id}`, f)}; }
     const inkLists = [...list.flatMap(p => Object.values(p.pages || {}).map(pgd => pgd.ink || [])), ...tpls.filter(t => t.kind === 'page').map(t => t.ink || [])];
     for (const L of inkLists) for (const st of L) if (st.t === 'img' && !out.imgFiles[st.id]) { const f = await DB.getFile('img:' + st.id); if (f) out.imgFiles[st.id] = {t:f.type, z:add(`image/${st.id}`, f)}; }
@@ -1070,14 +1073,18 @@ async function buildBackup(list, withFiles, full){
   if (!withFiles) return {blob:json, ext:'json'};
   // 中身は zip だが、拡張子は .gridnote にする（iPad・iPhoneは .zip をファイル選択の画面で展開してしまい、選べないことがあるため）
   const z = await makeZip([{name:'gridnote.json', blob:json}, ...items]);
-  return {blob:new Blob([z], {type:'application/octet-stream'}), ext:'gridnote'};
+  return {blob:new Blob([z], {type:'application/octet-stream'}), ext:'gridnote', broken};
+}
+function brokenNotice(list){
+  if (!list?.length) return;
+  dialog({title:'入れられなかったPDFがあります', msg:`次のPDFは端末に保存されたデータが壊れていたため、バックアップに入れませんでした。\n\n${list.map(x => '・' + x).join('\n')}\n\n図案を開いてそのページを表示すると、PDFを選び直せます。選び直してから、もう一度バックアップしてください。`, ok:'OK', cancel:''});
 }
 async function exportAll(withFiles){
   toast('バックアップを作っています…', 30000);
   const all = ((await DB.all('projects')) || []).map(migrate);
   const bk = await buildBackup(all, withFiles, true);
   if (await saveFile(`gridnote-backup-${ymd()}.${bk.ext}`, bk.blob)) {
-    await DB.put('meta', {at:Date.now(), withFiles}, 'lastBackup'); toast('バックアップを書き出しました'); renderBackupInfo();
+    await DB.put('meta', {at:Date.now(), withFiles}, 'lastBackup'); toast('バックアップを書き出しました'); renderBackupInfo(); brokenNotice(bk.broken);
   }
 }
 $('exportBtn').addEventListener('click', () => exportAll($('withPdf').checked));
@@ -1196,15 +1203,20 @@ const ink = () => (pg().ink ||= []);
 const isPdfPage = () => S.entry?.k === 'pdf';
 const hasPdfBg = () => !!(S.entry && S.page && S.base);
 
+async function isPdfBlob(b){ try { return latin1(new Uint8Array(await b.slice(0, 1024).arrayBuffer())).includes('%PDF'); } catch (e) { return false; } }
 async function getPdfBlob(p, key = p.id){
-  let blob = await DB.getFile(key);
-  if (blob) return blob;
+  let blob = await DB.getFile(key), broken = false;
+  if (blob && await isPdfBlob(blob)) return blob;
+  if (blob) broken = true; // 端末に保存されたデータが壊れている（PDFではない）
   const sr = projSrcs(p).find(x => x.key === key), nm = sr && sr.name !== p.name ? `「${p.name}」の「${sr.name}」` : `「${p.name}」`;
-  const r = await dialog({title:'PDFを選んでください', msg:`${nm}のPDFがこの端末にありません。同じPDFファイルを選ぶと、印や手書きをそのまま使えます。`, ok:'ファイルを選ぶ'});
+  const r = await dialog({title:'PDFを選んでください', msg:broken ? `${nm}のPDFのデータが壊れています。同じPDFファイルを選び直すと、印や手書きをそのまま使えます。` : `${nm}のPDFがこの端末にありません。同じPDFファイルを選ぶと、印や手書きをそのまま使えます。`, ok:'ファイルを選ぶ'});
   if (!r) return null;
   const f = await pickFile(''); if (!f) return null;
   try { await checkPdfFile(f); } catch (err) { toast(pdfErrorText(err), 7000); return null; }
-  await DB.putFile(key, f); return f;
+  await DB.putFile(key, f);
+  for (let n = 0; n < (sr?.pages || 1); n++) DB.del('files', 'thumb:' + key + '|' + n).catch(() => {}); // 古いサムネイルを消す
+  liteCache.delete(key);
+  return DB.getFile(key);
 }
 // 図案のPDFは、使うときに1つずつ開く（開いたものは図案を閉じるまで使い回す）
 // lite：大きな画像を描かない設定で開く（その画像は端末で描く）。文字検索などもこちらを使う
