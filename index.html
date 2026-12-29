@@ -417,13 +417,13 @@ function pickFiles(){ // 複数選べる（ページごとに別のPDFになっ�
 
 /* ---------- 設定 ---------- */
 let settings = {plan:'#ffd21f', done:'#3fb0e8', alpha:0.55, penOnly:false, strict:true,
-  penColor:'#1d2433', penW:1.2, hlColor:'#ffe14d', hlW:7, shape:'line', park:'#2563eb', textSize:14, findWidth:true, findCi:true, findAll:false, matchThr:0.8, inkErase:'stroke', holdOn:true, holdMs:500};
+  penColor:'#1d2433', penW:1.2, hlColor:'#ffe14d', hlW:7, shape:'line', park:'#ff00c8', textSize:14, findWidth:true, findCi:true, findAll:false, matchThr:0.8, inkErase:'stroke', holdOn:true, holdMs:500};
 const PEN_COLORS = ['#1d2433', '#1f5fd1', '#d8342c', '#1e9a52', '#ef7d16'];
 const HL_COLORS = ['#ffe14d', '#ff8fc0', '#7cc8ff', '#8ee68a'];
 const PEN_W = [[0.7, '細'], [1.2, '中'], [2.2, '太']];
 const HL_W = [[4, '細'], [7, '中'], [12, '太']];
 const TEXT_S = [[10, '小'], [14, '中'], [20, '大']];
-const PLAN_C = ['#ffd21f', '#ff9f1c', '#ff8fc0', '#7cc8ff'], DONE_C = ['#3fb0e8', '#26c46b', '#8b5cf6', '#9aa3ad'], PARK_C = ['#2563eb', '#e11d48', '#7c3aed', '#0f766e'];
+const PLAN_C = ['#ffd21f', '#ff9f1c', '#ff8fc0', '#7cc8ff'], DONE_C = ['#3fb0e8', '#26c46b', '#8b5cf6', '#9aa3ad'], PARK_C = ['#ff00c8', '#ff1f3d', '#0066ff', '#9d1fff', '#00c9a7']; // パーキングは目立つ鮮やかな色（マゼンタ・赤・青・紫・青緑）
 const FONT = '-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP","Yu Gothic UI",Meiryo,sans-serif';
 function applySwatches(){
   $('swPlan').style.background = settings.plan; $('swDone').style.background = settings.done;
@@ -2953,6 +2953,7 @@ async function start(){
   applyPhone();
   try { const s = await DB.get('meta', 'settings'); if (s) settings = {...settings, ...s}; } catch (e) {}
   if (settings.done === '#add8e6') { settings.done = '#3fb0e8'; saveSettings(); } // 薄すぎた水色を置き換える
+  { const old = {'#2563eb':'#0066ff', '#e11d48':'#ff1f3d', '#7c3aed':'#9d1fff', '#0f766e':'#00c9a7'}; if (old[settings.park]) { settings.park = old[settings.park]; saveSettings(); } } // パーキングの色を鮮やかな色に置き換える
   applySwatches();
   await loadTemplates();
   try { lastPages = (await DB.get('meta', 'lastPages')) || {}; } catch (e) {}
